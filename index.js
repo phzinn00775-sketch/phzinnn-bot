@@ -1,8 +1,6 @@
 const path = require("path");
-const os = require("os");
 const crypto = require("crypto");
 const http = require("http");
-const { execFileSync } = require("child_process");
 const nodemailer = require("nodemailer");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 
@@ -16,73 +14,10 @@ const {
 } = require("discord.js");
 
 const token = (process.env.DISCORD_TOKEN || "").trim();
-const runtimeDir = path.join(os.tmpdir(), "phzinnn-bot-runtime");
-fs.mkdirSync(runtimeDir, { recursive: true });
-const supervisorReloadFile = path.join(runtimeDir, ".phzinnn-supervisor.reload");
-const updateNoticeFile = path.join(runtimeDir, ".phzinnn-update-notice");
 if (!token || token === "COLE_SEU_TOKEN_DO_BOT_AQUI") {
-  console.error("ERRO: DISCORD_TOKEN não configurado. Confira o arquivo .env na mesma pasta do index.js.");
+  console.error("ERRO: DISCORD_TOKEN não configurado nas variáveis de ambiente.");
   process.exit(1);
 }
-
-// Ao iniciar uma atualização nesta mesma pasta, encerra a instância anterior
-// deste bot antes de abrir uma nova conexão com o Discord.
-const instanceLockFile = path.join(runtimeDir, ".phzinnn-instance.json");
-const thisProjectDir = path.resolve(__dirname);
-const thisProcessStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
-function readProcessInfo(pid) {
-  try {
-    if (process.platform === "win32") {
-      const script = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'; if($p){@{ExecutablePath=$p.ExecutablePath;CommandLine=$p.CommandLine;StartedAt=$p.CreationDate.ToUniversalTime().ToString('o')}|ConvertTo-Json -Compress}`;
-      const raw = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
-      return raw ? JSON.parse(raw) : null;
-    }
-    const cwd = fs.realpathSync(`/proc/${pid}/cwd`);
-    const command = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
-    return { cwd, CommandLine: command, ExecutablePath: fs.realpathSync(`/proc/${pid}/exe`) };
-  } catch { return null; }
-}
-function sameBotProcess(record) {
-  const pid = Number(record?.pid);
-  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || path.resolve(String(record?.projectDir || "")) !== thisProjectDir) return false;
-  const info = readProcessInfo(pid);
-  if (!info || !/node(\.exe)?$/i.test(path.basename(String(info.ExecutablePath || ""))) || !String(info.CommandLine || "").toLowerCase().includes("index.js")) return false;
-  if (process.platform !== "win32" && path.resolve(String(info.cwd || "")) !== thisProjectDir) return false;
-  if (info.StartedAt && Math.abs(Date.parse(record.startedAt) - Date.parse(info.StartedAt)) > 15000) return false;
-  return true;
-}
-function acquireBotInstance() {
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      const fd = fs.openSync(instanceLockFile, "wx");
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, projectDir: thisProjectDir, startedAt: thisProcessStartedAt }), "utf8");
-      fs.closeSync(fd);
-      return;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      let old = null;
-      try { old = JSON.parse(fs.readFileSync(instanceLockFile, "utf8")); } catch {}
-      if (sameBotProcess(old)) {
-        console.log(`Encerrando o bot antigo (PID ${old.pid}) antes de iniciar esta versão...`);
-        try { process.kill(Number(old.pid), "SIGTERM"); } catch (killError) { if (killError.code !== "ESRCH") throw killError; }
-        const waitArray = new Int32Array(new SharedArrayBuffer(4));
-        const deadline = Date.now() + 8000;
-        while (Date.now() < deadline) {
-          try { process.kill(Number(old.pid), 0); Atomics.wait(waitArray, 0, 0, 100); }
-          catch { break; }
-        }
-        try { process.kill(Number(old.pid), 0); throw new Error("O bot antigo continua ativo. Feche a janela dele e tente iniciar novamente."); }
-        catch (checkError) { if (checkError.message.includes("continua ativo")) throw checkError; }
-      }
-      try { fs.unlinkSync(instanceLockFile); } catch (unlinkError) { if (unlinkError.code !== "ENOENT") throw unlinkError; }
-    }
-  }
-  throw new Error("Não consegui garantir uma única instância do bot. Feche outros processos deste bot e tente novamente.");
-}
-acquireBotInstance();
-process.on("exit", () => {
-  try { const lock = JSON.parse(fs.readFileSync(instanceLockFile, "utf8")); if (Number(lock.pid) === process.pid) fs.unlinkSync(instanceLockFile); } catch {}
-});
 let botShutdownStarted = false;
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => {
   if (botShutdownStarted) return;
@@ -2871,38 +2806,12 @@ async function rotateGuildInvite(guild){
   finally{inviteRotationLocks.delete(guild.id);}
 }
 
-async function announceBotUpdate() {
-  if (!fs.existsSync(updateNoticeFile)) return false;
-  let notice={};try{notice=JSON.parse(fs.readFileSync(updateNoticeFile,"utf8"));}catch{}
-  const matchesUpdateName=channel=>/atualiza|updates/i.test(String(channel?.name||""));
-  const configured=botSettings.updateChannelId?await client.channels.fetch(String(botSettings.updateChannelId)).catch(()=>null):null;
-  const notification=botSettings.notificationChannelId?await client.channels.fetch(String(botSettings.notificationChannelId)).catch(()=>null):null;
-  let channel=configured?.isTextBased()&&typeof configured.send==="function"?configured:null;
-  const primaryGuild=notification?.guild||null;
-  if(!channel||!matchesUpdateName(channel)){
-    const guilds=primaryGuild?[primaryGuild,...client.guilds.cache.filter(g=>g.id!==primaryGuild.id).values()]:[...client.guilds.cache.values()];
-    for(const guild of guilds){
-      channel=guild.channels.cache.find(candidate=>matchesUpdateName(candidate)&&candidate.isTextBased()&&typeof candidate.send==="function")||null;
-      if(channel)break;
-    }
-  }
-  if(!channel)channel=notification?.isTextBased()&&typeof notification.send==="function"?notification:null;
-  if(!channel){console.warn("Aviso de atualização pendente: não encontrei canal de texto chamado Atualizações nem canal de avisos configurado.");return false;}
-  const loadedAt=new Date().toLocaleString("pt-BR",{timeZone:"America/Sao_Paulo"});
-  await channel.send({content:`🔄 **Bot atualizado!**\nAs mudanças mais recentes foram carregadas e o bot já está online.\n🕒 ${loadedAt}`,allowedMentions:{parse:[]}});
-  if(botSettings.updateChannelId!==channel.id){botSettings.updateChannelId=channel.id;saveBotSettings();}
-  try{fs.unlinkSync(updateNoticeFile);}catch(error){if(error.code!=="ENOENT")console.warn("Aviso publicado, mas não consegui limpar o marcador:",error.message);}
-  console.log(`Aviso de atualização enviado em #${channel.name}. Atualização solicitada em ${notice.requestedAt||"horário não registrado"}.`);
-  return true;
-}
-
 client.once("ready", async () => {
   startKeyGeneratorBackup();
   console.log(`Conectado como ${client.user.tag} (ID: ${client.user.id})`);
   for(const [guildId,config] of Object.entries(botSettings.automaticKeyGeneration||{}).filter(([,entry])=>entry?.active))try{startAutomaticKeyGeneration(guildId);}catch(error){config.active=false;config.lastError=error.message;config.pausedAt=new Date().toISOString();saveBotSettings();console.warn(`Geração automática de keys pausada ao iniciar (${guildId}):`,error.message);}
   const queueCleanup=clearOrgWaitingQueuesOnRestart();if(queueCleanup.clearedQueues)console.log(`Filas limpas ao reiniciar: ${queueCleanup.clearedPlayers} jogador(es) removido(s) de ${queueCleanup.clearedQueues} fila(s); ${queueCleanup.refunded} aposta(s) antiga(s) devolvida(s).`);
   setInterval(()=>clearOrgWaitingQueuesAndRefresh().catch(error=>console.warn("Não consegui limpar as filas automaticamente:",error.message)),10*60*1000);
-  announceBotUpdate().catch(error=>console.warn("Falha ao publicar o aviso de atualização:",error.message));
   for(const [orderId,order] of Object.entries(orders))if(saleOrderAwaitingSeller(order))startSaleQueueReminder(orderId,false);
   scheduleStorePanelRefresh();
   setInterval(()=>refreshStorePanels().catch(error=>console.warn("Sincronização automática da loja falhou:",error.message)),5*60*1000);
@@ -3329,13 +3238,7 @@ client.on("interactionCreate", async interaction => {
       }
       if (interaction.commandName === "atualizar-bot") {
         if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔ Somente o dono pode recarregar o bot.", ephemeral: true });
-        try {
-          fs.writeFileSync(supervisorReloadFile, JSON.stringify({ requestedBy: interaction.user.id, requestedAt: new Date().toISOString() }), "utf8");
-          return interaction.reply({ content: "🔄 Recarregamento solicitado. O bot vai reconectar em alguns segundos e carregar os arquivos que já estão nesta pasta.", ephemeral: true });
-        } catch (error) {
-          console.error("Não consegui solicitar o recarregamento do bot:", error.message);
-          return interaction.reply({ content: "❌ Não consegui solicitar o recarregamento. Confira se o bot pode gravar arquivos nesta pasta.", ephemeral: true });
-        }
+        return interaction.reply({ content: "🔄 Para reiniciar ou aplicar uma atualização, use o botão de redeploy no Skyhost.", ephemeral: true });
       }
       if (interaction.commandName === "proibir-mensagens" || interaction.commandName === "liberar-mensagens") {
         if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔ Somente o dono pode configurar o bloqueio de mensagens por cargo.", ephemeral: true });

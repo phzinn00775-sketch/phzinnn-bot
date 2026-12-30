@@ -5,8 +5,6 @@ node_modules/
 *.log
 *.tmp
 *.bak
-.phzinnn-instance.json
-.phzinnn-supervisor.*
 backups/
 ticket-transcripts/
 store-banners/
