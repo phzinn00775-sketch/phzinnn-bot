@@ -4,7 +4,7 @@
   "description": "PHZINNN Discord Store Bot v3.7 com configuração seletiva de canais privados e cargos autorizados",
   "main": "index.js",
   "scripts": {
-    "start": "node bot-supervisor.js"
+    "start": "node index.js"
   },
   "dependencies": {
     "discord.js": "^14.19.3",
