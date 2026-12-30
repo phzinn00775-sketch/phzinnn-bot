@@ -1,10 +1,16 @@
 const path = require("path");
+const os = require("os");
 const crypto = require("crypto");
 const http = require("http");
 const nodemailer = require("nodemailer");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 
 const fs = require("fs");
+const dataDir = process.env.PHZINNN_DATA_DIR
+  ? path.resolve(process.env.PHZINNN_DATA_DIR)
+  : process.platform === "win32" ? __dirname : path.join(os.tmpdir(), "phzinnn-data");
+fs.mkdirSync(dataDir, { recursive: true });
+const dataPath = name => path.join(dataDir, name);
 const QRCode = require("qrcode");
 const {
   Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder,
@@ -31,7 +37,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => {
 const sellerRoleName = process.env.SELLER_ROLE_NAME || "💎・『𝐀𝐃𝐌』⚡";
 const supportRoleName = process.env.SUPPORT_ROLE_NAME || sellerRoleName;
 const categoryId = (process.env.TICKET_CATEGORY_ID || "").trim();
-const settingsFile = path.join(__dirname, "bot-settings.json");
+const settingsFile = dataPath("bot-settings.json");
 const botSettings = loadJson(settingsFile, {
   purchaseLogChannelId: (process.env.PURCHASE_LOG_CHANNEL_ID || "").trim(),
   welcomeChannelId: (process.env.WELCOME_CHANNEL_ID || "").trim(),
@@ -132,19 +138,19 @@ async function sendGuildLog(guild, type, title, description, color = 0x5865F2) {
     return true;
   } catch (error) { console.warn(`Falha ao enviar log ${type}:`, error.message || error); return false; }
 }
-const systemLogsFile=path.join(__dirname,"system-logs.json");
+const systemLogsFile=dataPath("system-logs.json");
 const loadedSystemLogs=loadJson(systemLogsFile,[]);
 let systemLogs=Array.isArray(loadedSystemLogs)?loadedSystemLogs:[];
 // Recursos avançados: permissões por cargo, verificação configurável e fila de vendedores.
-const accessFile = path.join(__dirname, "role-access.json");
+const accessFile = dataPath("role-access.json");
 let roleAccess = loadJson(accessFile, {});
-const channelAccessFile = path.join(__dirname, "channel-access.json");
+const channelAccessFile = dataPath("channel-access.json");
 let channelAccess = loadJson(channelAccessFile, {});
-const verificationFile = path.join(__dirname, "verification-settings.json");
+const verificationFile = dataPath("verification-settings.json");
 let verificationSettings = loadJson(verificationFile, { roleId: "", channelId: "" });
-const sellerStateFile = path.join(__dirname, "seller-state.json");
+const sellerStateFile = dataPath("seller-state.json");
 let sellerState = loadJson(sellerStateFile, { queue: [], online: {}, stats: {}, pix: {} });
-const orgQueueFile = path.join(__dirname, "org-queue-state.json");
+const orgQueueFile = dataPath("org-queue-state.json");
 let orgQueueState = loadJson(orgQueueFile, { guilds: {} });
 function saveOrgQueueState() { saveJson(orgQueueFile, orgQueueState); }
 function orgGuildState(guildId) {
@@ -160,7 +166,7 @@ function orgGuildState(guildId) {
   state.stakeValues = Array.isArray(state.stakeValues) && state.stakeValues.length ? [...new Set(state.stakeValues.map(Number).filter(value=>Number.isInteger(value)&&value>=1&&value<=100))].sort((a,b)=>b-a) : [100,50,25,15,10,5,1];
   return state;
 }
-const inviteRewardsFile=path.join(__dirname,"invite-rewards.json");
+const inviteRewardsFile=dataPath("invite-rewards.json");
 let inviteRewards=loadJson(inviteRewardsFile,{guilds:{}});inviteRewards.guilds=inviteRewards.guilds&&typeof inviteRewards.guilds==="object"?inviteRewards.guilds:{};
 function inviteGuildState(guildId){const id=String(guildId||"");inviteRewards.guilds[id]=inviteRewards.guilds[id]||{snapshots:{},invitedMembers:{},inviteCounts:{},joinCoinsGiven:{},personalInvites:{}};const state=inviteRewards.guilds[id];for(const key of ["snapshots","invitedMembers","inviteCounts","joinCoinsGiven","personalInvites"])state[key]=state[key]&&typeof state[key]==="object"?state[key]:{};return state;}
 function saveInviteRewards(){saveJson(inviteRewardsFile,inviteRewards);}
@@ -278,7 +284,7 @@ function awardOrgMatch(guildId,match,side) {
   winners.forEach((id,index)=>{state.wallets[id]=Math.max(0,Number(state.wallets[id])||0)+share+(index===0?remainder:0);});
   match.status="completed";match.winner=side;match.completedAt=new Date().toISOString();match.payouts=winners.map((id,index)=>({userId:id,coins:share+(index===0?remainder:0)}));saveOrgQueueState();return match.payouts;
 }
-const promoterStateFile=path.join(__dirname,"promoter-state.json");
+const promoterStateFile=dataPath("promoter-state.json");
 let promoterState=loadJson(promoterStateFile,{profiles:{}});
 promoterState.profiles=promoterState.profiles&&typeof promoterState.profiles==="object"?promoterState.profiles:{};
 promoterState.publicPanels=promoterState.publicPanels&&typeof promoterState.publicPanels==="object"?promoterState.publicPanels:{};
@@ -341,7 +347,7 @@ function hasSellerPermission(member, permission) {
 function activeSellerId() { return sellerState.queue.find(id => sellerState.online[id]) || null; }
 function addSellerStat(id, key) { sellerState.stats[id] = sellerState.stats[id] || { received:0, confirmed:0, refused:0, shifts:[] }; sellerState.stats[id][key] = (sellerState.stats[id][key] || 0) + 1; saveSellerState(); }
 function sellerQueueText() { return sellerState.queue.filter(id => sellerState.online[id]).map((id,i)=>`${i+1}. <@${id}>`).join("\n") || "Ninguém está online no momento."; }
-const couponsFile = path.join(__dirname, "coupons.json");
+const couponsFile = dataPath("coupons.json");
 let coupons = loadJson(couponsFile, {});
 const pendingCoupons = new Map();
 const pendingDownloadUploads = new Map();
@@ -364,7 +370,7 @@ function couponForUser(code,userId) {
   if(couponUserUseCount(coupon,uid)>=Math.max(1,Number(coupon.usesPerUser)||1))return null;
   return claimed||couponRedeemedCount(coupon)<Number(coupon.maxUses||0)?coupon:null;
 }
-const pixSettingsFile = path.join(__dirname, "pix-settings.json");
+const pixSettingsFile = dataPath("pix-settings.json");
 let pixSettings = loadJson(pixSettingsFile, {
   key: (process.env.PIX_KEY || "").trim(),
   name: (process.env.PIX_NAME || "").trim(),
@@ -563,12 +569,12 @@ function makePixPayload(amount, txid, settings = pixSettings) {
   return payload + crc16ccitt(payload);
 }
 
-const storesFile = path.join(__dirname, "stores.json");
+const storesFile = dataPath("stores.json");
 let stores = loadJson(storesFile, [{ id: "principal", name: "Loja Principal", active: true, bannerUrl: "" }]);
 function saveStores(storeIds = null) { saveJson(storesFile, stores); scheduleStorePanelRefresh(storeIds); }
-const productsFile = path.join(__dirname, "products.json");
-const ordersFile = path.join(__dirname, "orders.json");
-const pollsFile = path.join(__dirname, "polls.json");
+const productsFile = dataPath("products.json");
+const ordersFile = dataPath("orders.json");
+const pollsFile = dataPath("polls.json");
 let polls = loadJson(pollsFile, {});
 if (!polls || Array.isArray(polls) || typeof polls !== "object") polls = {};
 function savePolls() { saveJson(pollsFile, polls); }
@@ -584,11 +590,11 @@ function pollMessagePayload(poll) {
     allowedMentions: { parse: [] }
   };
 }
-const webAccountsFile = path.join(__dirname, "web-accounts.json");
+const webAccountsFile = dataPath("web-accounts.json");
 let webAccounts = loadJson(webAccountsFile, []);
-const ownerLogsFile = path.join(__dirname, "owner-logs.json");
+const ownerLogsFile = dataPath("owner-logs.json");
 let ownerLogs = loadJson(ownerLogsFile, []);
-const stockMovementsFile = path.join(__dirname, "stock-movements.json");
+const stockMovementsFile = dataPath("stock-movements.json");
 let stockMovements = loadJson(stockMovementsFile, []);
 function addStockMovement(interaction, product, type, quantity, before, after) {
   stockMovements.unshift({ at: new Date().toISOString(), userId: interaction.user.id, productId: product.id, productName: product.name, type, quantity, before, after });
@@ -652,7 +658,7 @@ function productsForStore(storeId) { return products.filter(p => p.storeId === s
 function storeById(storeId) { return stores.find(st => st.id === storeId); }
 let orders = loadJson(ordersFile, {});
 // PHZINNN v3.0: carrinhos, fidelidade, avaliações, comissões, metas e notificações.
-const v3File = path.join(__dirname, "v3-data.json");
+const v3File = dataPath("v3-data.json");
 let v3Data = loadJson(v3File, { carts: {}, cartCoupons:{}, pendingCoupons:{}, cartPanelMessages:{}, cartLifecycle:{}, stockAlerts:{}, loyalty: {}, reviews: [], commissionPercent: 5, goals: {}, notifications: {}, orderExpiryHours: 24, favorites: {}, referrals: {}, referralRewards: {}, expenses: [], lowStockAlerted: {}, lastBackupAt: null, schemaVersion: 3, revenueResetAt: null, excludedRevenueProductIds: [] });
 for (const [key, fallback] of Object.entries({ favorites:{}, referrals:{}, referralRewards:{}, expenses:[], lowStockAlerted:{}, sellerCommissionPercent:{}, competitorProducts:[], cartCoupons:{}, pendingCoupons:{}, cartPanelMessages:{}, cartLifecycle:{}, stockAlerts:{}, revenueResetAt:null, excludedRevenueProductIds:[], schemaVersion:3 })) if (v3Data[key] === undefined) v3Data[key] = fallback;
 function saveV3() { saveJson(v3File, v3Data); }
@@ -1099,12 +1105,12 @@ function expirePendingOrders() {
   }
   saveJson(ordersFile,orders);
 }
-const backupDir = path.join(__dirname, "backups");
+const backupDir = dataPath("backups");
 const backupFiles = ["products.json","orders.json","stores.json","web-accounts.json","seller-state.json","promoter-state.json","role-access.json","channel-access.json","verification-settings.json","bot-settings.json","pix-settings.json","coupons.json","stock-movements.json","owner-logs.json","system-logs.json","v3-data.json"];
 function backupNow() {
   fs.mkdirSync(backupDir, { recursive:true }); const stamp = new Date().toISOString().replace(/[:.]/g,"-"); const target = path.join(backupDir,`backup-${stamp}`); fs.mkdirSync(target,{recursive:true});
   for (const name of backupFiles) {
-    const source=path.join(__dirname,name); if(!fs.existsSync(source)) continue;
+    const source=dataPath(name); if(!fs.existsSync(source)) continue;
     fs.copyFileSync(source,path.join(target,name));
   }
   v3Data.lastBackupAt=new Date().toISOString(); saveV3(); const old=fs.readdirSync(backupDir).filter(n=>n.startsWith("backup-")).sort(); for(const name of old.slice(0,Math.max(0,old.length-30))) fs.rmSync(path.join(backupDir,name),{recursive:true,force:true}); return target;
@@ -1116,7 +1122,7 @@ function startDashboard() {
   // The web panel is intentionally restricted to this computer. Ignore DASHBOARD_HOST
   // so a .env value such as 0.0.0.0 cannot expose the admin panel to the local network.
   const host="127.0.0.1";
-  const adminToken=crypto.randomBytes(32).toString("hex"), adminSessionFile=path.join(__dirname,"dashboard-admin-sessions.json"), savedAdminSessionHashes=loadJson(adminSessionFile,[]), adminSessionHashes=new Set(Array.isArray(savedAdminSessionHashes)?savedAdminSessionHashes.filter(x=>typeof x==="string"):[]), sessions=new Map(), rateLimits=new Map(), pendingEmailVerifications=new Map();
+  const adminToken=crypto.randomBytes(32).toString("hex"), adminSessionFile=dataPath("dashboard-admin-sessions.json"), savedAdminSessionHashes=loadJson(adminSessionFile,[]), adminSessionHashes=new Set(Array.isArray(savedAdminSessionHashes)?savedAdminSessionHashes.filter(x=>typeof x==="string"):[]), sessions=new Map(), rateLimits=new Map(), pendingEmailVerifications=new Map();
   const dashboardPage=path.join(__dirname,"web-dashboard.html"), storePage=path.join(__dirname,"web-store.html");
   const sendJson=(res,status,data)=>{res.writeHead(status,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"});res.end(JSON.stringify(data));};
   const isSecureRequest=req=>Boolean(req.socket.encrypted || (process.env.DASHBOARD_TRUST_PROXY==="true" && String(req.headers["x-forwarded-proto"]||"").split(",")[0].trim()==="https"));
@@ -1230,14 +1236,14 @@ function startDashboard() {
       return sendJson(res,200,{products:products.filter(p=>p.active!==false).length,orders:currentOrders.length,historicalOrders:Object.keys(orders).length,confirmed:confirmed.length,pending,revenueCents:revenue,sellers:Object.keys(metrics).length,commissionPercent:Number(v3Data.commissionPercent||0),lastBackupAt:v3Data.lastBackupAt||null,revenueResetAt:v3Data.revenueResetAt||null,excludedRevenueProductIds:v3Data.excludedRevenueProductIds||[]});
     }
     if(route==="/api/logs/transcripts"&&req.method==="GET"){
-      const directory=path.join(__dirname,"ticket-transcripts");let files=[];
+      const directory=dataPath("ticket-transcripts");let files=[];
       try{files=fs.readdirSync(directory,{withFileTypes:true}).filter(entry=>entry.isFile()&&/^[\w.-]+\.txt$/i.test(entry.name)).map(entry=>{const stat=fs.statSync(path.join(directory,entry.name));return {name:entry.name,updatedAt:stat.mtime.toISOString(),bytes:stat.size};}).sort((a,b)=>new Date(b.updatedAt)-new Date(a.updatedAt)).slice(0,500);}catch(error){if(error.code!=="ENOENT")throw error;}
       return sendJson(res,200,{transcripts:files});
     }
     const transcriptMatch=route.match(/^\/api\/logs\/transcripts\/([^/]+)$/);
     if(transcriptMatch&&req.method==="GET"){
       const fileName=decodeURIComponent(transcriptMatch[1]);if(path.basename(fileName)!==fileName||!/^[\w.-]+\.txt$/i.test(fileName))return sendJson(res,400,{error:"Nome de transcrição inválido."});
-      const filePath=path.join(__dirname,"ticket-transcripts",fileName);if(!fs.existsSync(filePath)||!fs.statSync(filePath).isFile())return sendJson(res,404,{error:"Transcrição não encontrada."});
+      const filePath=path.join(dataDir,"ticket-transcripts",fileName);if(!fs.existsSync(filePath)||!fs.statSync(filePath).isFile())return sendJson(res,404,{error:"Transcrição não encontrada."});
       const safeName=fileName.replace(/[\r\n"\\]/g,"_");res.writeHead(200,{"Content-Type":"text/plain; charset=utf-8","Content-Length":fs.statSync(filePath).size,"Content-Disposition":`attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,"X-Content-Type-Options":"nosniff","Cache-Control":"private, no-store"});return fs.createReadStream(filePath).pipe(res);
     }
     if(route==="/api/logs"&&req.method==="GET"){
@@ -1529,11 +1535,11 @@ function startDashboard() {
           if(!allowed.has(contentType))return sendJson(res,400,{error:"Use PNG, JPG, WEBP, GIF, MP4, WEBM ou MOV."});
           const buffer=Buffer.from(match[2],"base64");if(!buffer.length||buffer.length>25*1024*1024)return sendJson(res,413,{error:"O arquivo precisa ter até 25 MB."});
           const extension={"image/png":".png","image/jpeg":".jpg","image/webp":".webp","image/gif":".gif","video/mp4":".mp4","video/webm":".webm","video/quicktime":".mov"}[contentType];
-          const directory=path.join(__dirname,"coupon-banners");fs.mkdirSync(directory,{recursive:true});const fileName=`banner-${crypto.randomBytes(6).toString("hex")}${extension}`;fs.writeFileSync(path.join(directory,fileName),buffer);next.bannerFile=fileName;next.bannerContentType=contentType;
+          const directory=dataPath("coupon-banners");fs.mkdirSync(directory,{recursive:true});const fileName=`banner-${crypto.randomBytes(6).toString("hex")}${extension}`;fs.writeFileSync(path.join(directory,fileName),buffer);next.bannerFile=fileName;next.bannerContentType=contentType;
         }
       }
       if(selectedCoupon){selectedCoupon.minPurchaseCents=minPurchaseCents;selectedCoupon.usesPerUser=usesPerUser;selectedCoupon.usageByUser=selectedCoupon.usageByUser||{};saveCoupons();}
-      if(previous.bannerFile&&previous.bannerFile!==next.bannerFile){const oldPath=path.resolve(__dirname,"coupon-banners",path.basename(String(previous.bannerFile)));if(oldPath.startsWith(path.resolve(__dirname,"coupon-banners")+path.sep)&&fs.existsSync(oldPath))fs.unlinkSync(oldPath);}
+      if(previous.bannerFile&&previous.bannerFile!==next.bannerFile){const oldPath=path.resolve(dataDir,"coupon-banners",path.basename(String(previous.bannerFile)));if(oldPath.startsWith(path.resolve(dataDir,"coupon-banners")+path.sep)&&fs.existsSync(oldPath))fs.unlinkSync(oldPath);}
       botSettings.couponPanelSettings=next;saveBotSettings();
       for(const guild of client.guilds.cache.values())if(serverProfile(guild.id)?.type!=="organization")await ensureCouponRedemptionChannels(guild);
       ownerLogs.unshift({at:new Date().toISOString(),userId:"web-dashboard",userTag:"Painel Web",action:"Configurar painel público de cupons",details:`Cupom ${couponCode||"não selecionado"}; banner ${mode}`,guildId:null});ownerLogs=ownerLogs.slice(0,1000);saveJson(ownerLogsFile,ownerLogs);
@@ -1904,7 +1910,7 @@ function persistStoreBanner(store, buffer, fileName = "banner.png") {
   if (!store || !Buffer.isBuffer(buffer) || !buffer.length || buffer.length > 8 * 1024 * 1024) throw new Error("O banner precisa ter até 8 MB.");
   const extension = (path.extname(String(fileName || "").split("?")[0]).toLowerCase().match(/^\.(png|jpe?g|gif|webp)$/) || [])[0];
   if (!extension) throw new Error("Use uma imagem PNG, JPG, GIF ou WEBP.");
-  const directory = path.join(__dirname, "store-banners");
+  const directory = dataPath("store-banners");
   fs.mkdirSync(directory, { recursive: true });
   const digest = crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 12);
   const localName = `banner-${safeName(store.id)}-${digest}${extension === ".jpeg" ? ".jpg" : extension}`;
@@ -1918,7 +1924,7 @@ function persistWelcomeBanner(buffer, fileName = "welcome.png") {
     : buffer.subarray(0, 6).toString("ascii").startsWith("GIF8") ? ".gif"
     : buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP" ? ".webp" : "";
   if (!extBySignature) throw new Error("Envie uma imagem PNG, JPG, GIF ou WEBP válida.");
-  const directory = path.join(__dirname, "welcome-banners"); fs.mkdirSync(directory, { recursive: true });
+  const directory = dataPath("welcome-banners"); fs.mkdirSync(directory, { recursive: true });
   const digest = crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 12);
   const localName = `welcome-${digest}${extBySignature}`;
   fs.writeFileSync(path.join(directory, localName), buffer);
@@ -1927,7 +1933,7 @@ function persistWelcomeBanner(buffer, fileName = "welcome.png") {
 function storeBannerAttachment(store) {
   const localName = path.basename(String(store?.bannerFile || ""));
   if (!localName || localName !== store.bannerFile) return null;
-  const fullPath = path.join(__dirname, "store-banners", localName);
+  const fullPath = path.join(dataDir, "store-banners", localName);
   if (!fs.existsSync(fullPath)) return null;
   return { name: localName, file: new AttachmentBuilder(fullPath, { name: localName }) };
 }
@@ -2423,7 +2429,7 @@ function couponRedemptionPanel() {
   if(coupon){const availability=settings.showSingleCouponAvailable&&remaining>0?"1 cupom disponível":`${remaining} cupons disponíveis`;embed.setDescription(`**${coupon.percent}% OFF**\n**Cupom:** \`${coupon.code}\`\n**Compra mínima:** ${money(couponMinCents(coupon))}\n\nClique no botão abaixo para receber o cupom no privado.`).addFields({name:"🎟️ Disponibilidade",value:availability,inline:false});}
   else embed.setDescription("Configure um cupom ativo no painel web para liberar o resgate público.");
   const files=[];let content="";
-  if(settings.bannerFile){const filePath=path.join(__dirname,"coupon-banners",path.basename(String(settings.bannerFile)));if(fs.existsSync(filePath)){const name=path.basename(filePath),type=String(settings.bannerContentType||"");files.push(new AttachmentBuilder(fs.readFileSync(filePath),{name}));if(type.startsWith("image/")||/\.(png|jpe?g|webp|gif)$/i.test(name))embed.setImage(`attachment://${name}`);}}
+  if(settings.bannerFile){const filePath=path.join(dataDir,"coupon-banners",path.basename(String(settings.bannerFile)));if(fs.existsSync(filePath)){const name=path.basename(filePath),type=String(settings.bannerContentType||"");files.push(new AttachmentBuilder(fs.readFileSync(filePath),{name}));if(type.startsWith("image/")||/\.(png|jpe?g|webp|gif)$/i.test(name))embed.setImage(`attachment://${name}`);}}
   else if(settings.bannerUrl){const url=String(settings.bannerUrl);if(/\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(url))content=url;else embed.setImage(url);}
   const button=new ButtonBuilder().setCustomId("public-coupon-claim").setLabel("🎟️ RESGATAR").setStyle(ButtonStyle.Primary).setDisabled(!usable||remaining<=0);
   return {...(content?{content,allowedMentions:{parse:[]}}:{}),embeds:[embed],components:[new ActionRowBuilder().addComponents(button)],...(files.length?{files}:{}),allowedMentions:{parse:[]}};
@@ -2674,7 +2680,7 @@ async function saveTicketTranscript(channel, closedBy) {
     for(const attachment of msg.attachments.values())lines.push(`Anexo: ${attachment.name||"arquivo"} — ${attachment.url}`);
     lines.push("");
   }
-  const directory=path.join(__dirname,"ticket-transcripts");fs.mkdirSync(directory,{recursive:true});
+  const directory=dataPath("ticket-transcripts");fs.mkdirSync(directory,{recursive:true});
   const fileName=`${safeName(channel.name)}-${channel.id}.txt`;const filePath=path.join(directory,fileName);
   fs.writeFileSync(filePath,lines.join("\n"),"utf8");
   const logId=botSettings.logChannels?.[channel.guild.id]?.tickets;
@@ -5983,10 +5989,10 @@ client.on("guildMemberAdd", async member => {
   try {
     const channel = await member.guild.channels.fetch(channelId);
     if (!channel || !channel.isTextBased() || !channel.send) return;
-    const welcomeDirectory = path.join(__dirname, "welcome-banners");
+    const welcomeDirectory = dataPath("welcome-banners");
     const customBannerName = path.basename(String(botSettings.welcomeBannerFile || ""));
     const customBannerPath = customBannerName && customBannerName === botSettings.welcomeBannerFile ? path.join(welcomeDirectory, customBannerName) : "";
-    const defaultBannerPath = path.join(welcomeDirectory, "welcome-phzinn-1k.png");
+    const defaultBannerPath = path.join(__dirname, "welcome-banners", "welcome-phzinn-1k.png");
     const welcomeBannerPath = customBannerPath && fs.existsSync(customBannerPath) ? customBannerPath : defaultBannerPath;
     const welcomeBannerName = fs.existsSync(welcomeBannerPath) ? path.basename(welcomeBannerPath) : "";
     const welcomeFiles = welcomeBannerName ? [new AttachmentBuilder(welcomeBannerPath, { name: welcomeBannerName })] : [];
