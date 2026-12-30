@@ -1790,6 +1790,13 @@ function roleMessageChannels(guild, role, action) {
       : channel.permissionOverwrites.cache.get(role.id)?.deny.has(PermissionsBitField.Flags.SendMessages))
     .sort((a, b) => a.rawPosition - b.rawPosition || a.name.localeCompare(b.name));
 }
+function canEditRoleChannelOverwrites(guild) {
+  return Boolean(guild?.members?.me?.permissions?.has(PermissionsBitField.Flags.ManageRoles));
+}
+function roleIsBelowBot(guild, role) {
+  const botMember = guild?.members?.me;
+  return Boolean(botMember && role && !role.managed && role.id !== guild.id && role.comparePositionTo(botMember.roles.highest) < 0);
+}
 function roleMessagePicker(guild, role, action, page = 0, notice = "") {
   const channels = roleMessageChannels(guild, role, action);
   const pageCount = Math.ceil(channels.size / 25);
@@ -3249,8 +3256,10 @@ client.on("interactionCreate", async interaction => {
       if (interaction.commandName === "proibir-mensagens" || interaction.commandName === "liberar-mensagens") {
         if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔ Somente o dono pode configurar o bloqueio de mensagens por cargo.", ephemeral: true });
         if (!interaction.guild) return interaction.reply({ content: "Use este comando dentro do servidor.", ephemeral: true });
+        if (!canEditRoleChannelOverwrites(interaction.guild)) return interaction.reply({ content: "⛔ Dê ao bot a permissão **Gerenciar Cargos** no servidor. O Discord exige essa permissão para editar permissões dos canais.", ephemeral: true });
         const role = interaction.options.getRole("cargo", true);
         if (role.id === interaction.guild.id) return interaction.reply({ content: "Por segurança, não é permitido aplicar esse comando ao @everyone.", ephemeral: true });
+        if (!roleIsBelowBot(interaction.guild, role)) return interaction.reply({ content: `⛔ Mova o cargo do bot para cima de **${role.name}** na lista de cargos e tente novamente. O cargo selecionado também não pode ser um cargo gerenciado por integração.`, ephemeral: true });
         const action = interaction.commandName === "proibir-mensagens" ? "block" : "allow";
         if (action === "block" && interaction.options.getString("modo") === "all-except-tickets") {
           const confirm = new ButtonBuilder().setCustomId(`role-message-all-confirm:${role.id}`).setLabel("🔒 Bloquear todos menos tickets").setStyle(ButtonStyle.Danger);
@@ -4636,9 +4645,11 @@ client.on("interactionCreate", async interaction => {
     }
     if (interaction.isButton() && interaction.customId.startsWith("role-message-all-confirm:")) {
       if (!isOwner(interaction.user.id)) return interaction.update({ content: "⛔ Somente o dono pode aplicar esse bloqueio geral.", components: [], embeds: [] });
+      if (!canEditRoleChannelOverwrites(interaction.guild)) return interaction.update({ content: "⛔ Dê ao bot a permissão **Gerenciar Cargos** no servidor e tente novamente.", components: [], embeds: [] });
       const roleId = interaction.customId.split(":")[1];
       const role = interaction.guild?.roles.cache.get(roleId);
       if (!role || role.id === interaction.guild.id) return interaction.update({ content: "Cargo inválido. Execute o comando novamente.", components: [], embeds: [] });
+      if (!roleIsBelowBot(interaction.guild, role)) return interaction.update({ content: `⛔ Mova o cargo do bot para cima de **${role.name}** na lista de cargos e tente novamente.`, components: [], embeds: [] });
       await interaction.deferUpdate();
       const channels = [...interaction.guild.channels.cache.values()].filter(channel => [ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type) && !isTicketOrCartChannel(channel));
       let updated = 0, alreadyBlocked = 0, failed = 0, processed = 0;
@@ -4667,9 +4678,11 @@ client.on("interactionCreate", async interaction => {
     }
     if (interaction.isStringSelectMenu() && interaction.customId.startsWith("role-message-pick:")) {
       if (!isOwner(interaction.user.id)) return interaction.update({ content: "⛔ Somente o dono pode configurar mensagens por cargo.", components: [], embeds: [] });
+      if (!canEditRoleChannelOverwrites(interaction.guild)) return interaction.update({ content: "⛔ Dê ao bot a permissão **Gerenciar Cargos** no servidor e tente novamente.", components: [], embeds: [] });
       const [, action, roleId] = interaction.customId.split(":");
       const role = interaction.guild?.roles.cache.get(roleId);
       if (!role) return interaction.update({ content: "Não encontrei esse cargo no servidor. Execute o comando novamente.", components: [], embeds: [] });
+      if (!roleIsBelowBot(interaction.guild, role)) return interaction.update({ content: `⛔ Mova o cargo do bot para cima de **${role.name}** na lista de cargos e tente novamente.`, components: [], embeds: [] });
       await interaction.deferUpdate();
       const failed = [];
       for (const channelId of interaction.values) {
