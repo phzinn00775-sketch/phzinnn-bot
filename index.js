@@ -74,13 +74,9 @@ async function handleUnauthorizedBotJoin(member){
   if(!member?.guild||!member.user?.bot)return;
   const settings=antiRaidSettingsForGuild(member.guild.id);if(settings.approvedBotIds.includes(member.id))return;
   const actor=await findAuditExecutor(member.guild,AuditLogEvent.BotAdd,member.id).catch(()=>null);
-  let removed=false,errorText="";
-  try{await member.kick("Bot/app sem autorização prévia (lista de bots aprovados do anti-raid)");removed=true;}catch(error){errorText=error.message||"permissão para expulsar ausente";}
-  let inviterResult="autor não identificado; não banido",inviterText=actor?actor.tag+" (ID "+actor.id+")":"autor não identificado";
-  if(actor&&!actor.bot){try{await member.guild.members.ban(actor.id,{reason:"Adicionou o bot não autorizado "+member.user.tag+" ("+member.id+")"});inviterResult="convidador banido";}catch(error){inviterResult="não foi possível banir o convidador: "+(error.message||"permissão Banir membros ausente");}}
-  const details="Bot: "+member.user.tag+" (ID "+member.id+")\nAdicionado por: "+inviterText+"\nBot: "+(removed?"removido do servidor":"não foi possível remover: "+errorText)+"\nResponsável: "+inviterResult+"\nPara permitir um bot, cadastre o ID na lista de bots autorizados antes de adicioná-lo.";
-  sendGuildLog(member.guild,"admin",removed?"⛔ Bot não autorizado removido":"⚠️ Bot não autorizado detectado",details,removed?0xED4245:0xFEE75C).catch(()=>{});
-  sendCentralNotification(member.guild.id,"⛔ Bot não autorizado **"+String(member.user.tag).replace(/@/g,"@​")+"** ("+member.id+") detectado em **"+String(member.guild.name).replace(/@/g,"@​")+"**. "+(removed?"Bot removido. ":"Não consegui remover o bot; confira Gerenciar membros. ")+"Convidador: "+inviterText+" — "+inviterResult+".",[]).catch(()=>{});
+  const inviterText=actor?`${actor.tag} (ID ${actor.id})`:"autor não identificado";
+  const details=`Bot: ${member.user.tag} (ID ${member.id})\nAdicionado por: ${inviterText}\nAção: bot mantido no servidor; nenhuma pessoa foi punida.`;
+  sendGuildLog(member.guild,"admin","🤖 Bot adicionado ao servidor",details,0x5865F2).catch(()=>{});
 }
 function clearChannelConfiguration(channelId) {
   let removed = 0;
@@ -1683,6 +1679,8 @@ const commands = [
   new SlashCommandBuilder().setName("pix-vendedor").setDescription("Cadastrar seus próprios dados Pix para receber pedidos"),
   new SlashCommandBuilder().setName("privatizar-servidor").setDescription("Tornar canais privados e manter apenas o canal de verificação público (dono)"),
   new SlashCommandBuilder().setName("configurar-canais-privados").setDescription("Selecionar canais privados e os cargos autorizados (dono)"),
+  new SlashCommandBuilder().setName("anti-raid").setDescription("Ativar, desativar ou consultar a proteção anti-raid (dono)")
+    .addStringOption(o=>o.setName("acao").setDescription("O que fazer com o anti-raid").setRequired(true).addChoices({name:"Ativar",value:"ativar"},{name:"Desativar",value:"desativar"},{name:"Ver status",value:"status"})),
   new SlashCommandBuilder().setName("proibir-mensagens").setDescription("Impedir um cargo de enviar mensagens nos canais selecionados (dono)")
     .addRoleOption(o=>o.setName("cargo").setDescription("Cargo que será impedido de conversar").setRequired(true))
     .addStringOption(o=>o.setName("modo").setDescription("Escolha canais específicos ou todos, mantendo os tickets livres").setRequired(false).addChoices({name:"Escolher canais",value:"manual"},{name:"Todos menos tickets",value:"all-except-tickets"})),
@@ -2878,6 +2876,17 @@ client.once("ready", async () => {
   } catch (e) { console.error("Não consegui registrar comandos:", e.message); }
 });
 
+client.on("guildCreate", async guild => {
+  if (!client.isReady()) return;
+  try {
+    const rest = new REST({ version: "10" }).setToken(token);
+    await rest.put(Routes.applicationGuildCommands(client.user.id, guild.id), { body: commands });
+    console.log(`Comandos registrados no novo servidor: ${guild.name} (${guild.id})`);
+  } catch (error) {
+    console.error(`Não consegui registrar comandos no novo servidor ${guild.name} (${guild.id}):`, error.message);
+  }
+});
+
 async function findAuditExecutor(guild,type,targetId){
   for(let attempt=0;attempt<3;attempt++){
     const logs=await guild.fetchAuditLogs({type,limit:12});
@@ -3252,6 +3261,16 @@ client.on("interactionCreate", async interaction => {
       if (interaction.commandName === "atualizar-bot") {
         if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔ Somente o dono pode recarregar o bot.", ephemeral: true });
         return interaction.reply({ content: "🔄 Para reiniciar ou aplicar uma atualização, use o botão de redeploy no Skyhost.", ephemeral: true });
+      }
+      if (interaction.commandName === "anti-raid") {
+        if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔ Somente o dono pode controlar o anti-raid.", ephemeral: true });
+        if (!interaction.guild) return interaction.reply({ content: "Use este comando dentro do servidor.", ephemeral: true });
+        const guildId=String(interaction.guildId),action=interaction.options.getString("acao",true),current=antiRaidSettingsForGuild(guildId);
+        if(action==="status")return interaction.reply({content:`🛡️ Anti-raid: **${current.enabled?"ATIVADO":"DESATIVADO"}**.\nProtege contra entrada em massa de membros (${current.joinThreshold} em ${current.windowSeconds}s). Bots adicionados são mantidos no servidor.`,ephemeral:true});
+        const enabled=action==="ativar";botSettings.antiRaidByGuild=botSettings.antiRaidByGuild||{};botSettings.antiRaidByGuild[guildId]={...current,enabled,updatedAt:new Date().toISOString(),updatedBy:interaction.user.id};saveBotSettings();
+        if(!enabled){antiRaidActiveUntil.delete(guildId);antiRaidJoinHistory.delete(guildId);}
+        addOwnerLog(interaction,enabled?"Ativar anti-raid":"Desativar anti-raid",`Servidor ${interaction.guild.name} (${guildId}); bots adicionados serão mantidos.`);
+        return interaction.reply({content:enabled?`🛡️ Anti-raid **ativado** em **${interaction.guild.name}**. Ele monitora entrada em massa de membros e aplica a configuração atual. Bots adicionados serão mantidos; ninguém será expulso ou banido por adicionar um bot.`:`🛡️ Anti-raid **desativado** em **${interaction.guild.name}**. A proteção contra entrada em massa de membros foi desligada. Bots adicionados continuam sendo mantidos.`,ephemeral:true});
       }
       if (interaction.commandName === "proibir-mensagens" || interaction.commandName === "liberar-mensagens") {
         if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔ Somente o dono pode configurar o bloqueio de mensagens por cargo.", ephemeral: true });
