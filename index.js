@@ -1113,11 +1113,12 @@ function backupNow() {
 }
 function startDashboard() {
   if (global.__phzinnDashboard) return global.__phzinnDashboard;
-  const password=String(process.env.DASHBOARD_PASSWORD||""); if(password.length<12) throw new Error("Defina DASHBOARD_PASSWORD com pelo menos 12 caracteres no .env.");
-  const port=Math.max(1024,Math.min(65535,Number(process.env.DASHBOARD_PORT||8787)));
-  // The web panel is intentionally restricted to this computer. Ignore DASHBOARD_HOST
-  // so a .env value such as 0.0.0.0 cannot expose the admin panel to the local network.
-  const host="127.0.0.1";
+  const publicDashboard=String(process.env.DASHBOARD_PUBLIC||"").trim().toLowerCase()==="true";
+  const password=String(process.env.DASHBOARD_PASSWORD||""),minimumPasswordLength=publicDashboard?16:12;
+  if(password.length<minimumPasswordLength) throw new Error(`Defina DASHBOARD_PASSWORD com pelo menos ${minimumPasswordLength} caracteres${publicDashboard?" para o painel público":""}.`);
+  if(publicDashboard&&String(process.env.DASHBOARD_TRUST_PROXY||"").trim().toLowerCase()!=="true") throw new Error("Para publicar o painel no Skyhost, configure DASHBOARD_TRUST_PROXY=true para validar HTTPS e a origem atrás do proxy.");
+  const requestedPort=Number(process.env.PORT||process.env.DASHBOARD_PORT||8787),port=Number.isInteger(requestedPort)&&requestedPort>=1&&requestedPort<=65535?requestedPort:8787;
+  const host=publicDashboard?"0.0.0.0":"127.0.0.1";
   const adminToken=crypto.randomBytes(32).toString("hex"), adminSessionFile=dataPath("dashboard-admin-sessions.json"), savedAdminSessionHashes=loadJson(adminSessionFile,[]), adminSessionHashes=new Set(Array.isArray(savedAdminSessionHashes)?savedAdminSessionHashes.filter(x=>typeof x==="string"):[]), sessions=new Map(), rateLimits=new Map(), pendingEmailVerifications=new Map();
   const dashboardPage=path.join(__dirname,"web-dashboard.html"), storePage=path.join(__dirname,"web-store.html");
   const sendJson=(res,status,data)=>{res.writeHead(status,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"});res.end(JSON.stringify(data));};
@@ -1213,6 +1214,7 @@ function startDashboard() {
   const server=http.createServer((req,res)=>{handleDashboardRequest(req,res).catch(error=>{console.error("Erro no painel web:",error);if(!res.headersSent)sendJson(res,error.status||500,{error:error.status?error.message:"Erro interno no painel."});else res.destroy();});});
   async function handleDashboardRequest(req,res){
     const route=new URL(req.url||"/","http://localhost").pathname;
+    if(route==="/health"&&req.method==="GET")return sendJson(res,200,{ok:true,service:"phzinnn-dashboard"});
     const publicPage=route==="/loja-online"||route==="/conta";
     const publicApi=route.startsWith("/api/auth/")||route.startsWith("/api/public/")||route==="/api/account/me"||route==="/api/account/library"||route.startsWith("/api/account/orders/")||route.startsWith("/api/account/download/");
     if(!publicPage&&!publicApi&&!adminOk(req))return sendAdminAuth(res);
@@ -1594,7 +1596,7 @@ function startDashboard() {
     if(route==="/api/web-orders"||route==="/api/products"||route.startsWith("/api/web-orders/")||route.startsWith("/api/products/"))return sendJson(res,405,{error:"Método não permitido."});
     return sendJson(res,404,{error:"Rota não encontrada."});
   }
-  server.listen(port,host);global.__phzinnDashboard=server;console.log(`Painel web PHZINNN disponível somente neste PC: http://${host}:${port}`);return server;
+  server.listen(port,host);global.__phzinnDashboard=server;console.log(publicDashboard?`Painel web PHZINNN publicado pelo Skyhost na porta ${port} com autenticação.`:`Painel web PHZINNN disponível somente neste PC: http://${host}:${port}`);return server;
 }
 const money = cents => `R$ ${(Number(cents) / 100).toFixed(2).replace(".", ",")}`;
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildPresences, GatewayIntentBits.GuildInvites, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] });
@@ -2818,6 +2820,7 @@ async function rotateGuildInvite(guild){
 }
 
 client.once("ready", async () => {
+  if(String(process.env.DASHBOARD_PUBLIC||"").trim().toLowerCase()==="true")try{startDashboard();}catch(error){console.error("Não consegui iniciar o painel web público:",error.message);}
   startKeyGeneratorBackup();
   console.log(`Conectado como ${client.user.tag} (ID: ${client.user.id})`);
   for(const [guildId,config] of Object.entries(botSettings.automaticKeyGeneration||{}).filter(([,entry])=>entry?.active))try{startAutomaticKeyGeneration(guildId);}catch(error){config.active=false;config.lastError=error.message;config.pausedAt=new Date().toISOString();saveBotSettings();console.warn(`Geração automática de keys pausada ao iniciar (${guildId}):`,error.message);}
@@ -3714,7 +3717,7 @@ client.on("interactionCreate", async interaction => {
       }
       if (interaction.commandName === "painel-web") {
         if(!isOwner(interaction.user.id))return interaction.reply({content:"Somente o dono pode iniciar o painel web.",ephemeral:true});
-        try{const port=Number(process.env.DASHBOARD_PORT||8787);const host="127.0.0.1";startDashboard();return interaction.reply({content:`🌐 Painel administrativo (somente neste PC): http://${host}:${port}\nO painel não fica disponível para outras pessoas pela internet ou rede local.`,ephemeral:true});}catch(e){return interaction.reply({content:`Não foi possível iniciar o painel: ${e.message}`,ephemeral:true});}
+        try{startDashboard();const publicDashboard=String(process.env.DASHBOARD_PUBLIC||"").trim().toLowerCase()==="true",publicUrl=String(process.env.DASHBOARD_PUBLIC_URL||"").trim().replace(/\/+$/g,"");if(publicDashboard)return interaction.reply({content:`🌐 Painel administrativo publicado no Skyhost.${publicUrl?`\nAbrir: ${publicUrl}`:" Abra a URL pública do serviço Web no painel Skyhost."}\nAcesso protegido pela senha DASHBOARD_PASSWORD.`,ephemeral:true});const port=Number(process.env.PORT||process.env.DASHBOARD_PORT||8787);return interaction.reply({content:`🌐 Painel administrativo (somente neste PC): http://127.0.0.1:${port}\nO painel não fica disponível para outras pessoas pela internet ou rede local.`,ephemeral:true});}catch(e){return interaction.reply({content:`Não foi possível iniciar o painel: ${e.message}`,ephemeral:true});}
       }
 
 
