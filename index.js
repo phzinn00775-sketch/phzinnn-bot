@@ -1850,11 +1850,20 @@ function availableStock(product) {
   return Math.max(0, product.stock - reserved);
 }
 function hasAdminRole(member) { return Boolean(isOwner(member?.id || member?.user?.id) || member?.roles?.cache?.some(r => r.name === adminRoleName) || member?.permissions?.has(PermissionsBitField.Flags.Administrator) || can(member, "manageSellers")); }
-function ownerPanel(guildId=null) {
+function ownerPanel(guildId=null,editServerType=false) {
   const confirmedOrders = financeRevenueOrders();
   const revenueCents = confirmedOrders.reduce((sum, o) => sum + orderRevenueCents(o), 0);
   const currentPeriodOrders = ordersSinceRevenueReset().length;
   const openTickets = client.channels?.cache?.filter(c => c.type === ChannelType.GuildText && String(c.topic || "").startsWith("MSA:") && !String(c.topic || "").startsWith("MSA:cart:")).size || 0;
+  const savedServerType=serverProfile(guildId)?.type;
+  const serverTypeRow=savedServerType&&!editServerType
+    ? new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId("owner-server-type-edit").setLabel(`🏷️ Tipo salvo: ${({organization:"Organização",store:"Loja",community:"Comunidade",custom:"Personalizado"})[savedServerType]||savedServerType} • Alterar`).setStyle(ButtonStyle.Secondary))
+    : new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("owner-server-type").setPlaceholder("🏷️ Definir o tipo deste servidor").addOptions(
+        {label:"Organização",value:"organization",description:"Divulgação, equipe, lives e segurança"},
+        {label:"Loja",value:"store",description:"Produtos, pedidos, pagamentos e estoque"},
+        {label:"Comunidade",value:"community",description:"Boas-vindas, verificação e moderação"},
+        {label:"Personalizado",value:"custom",description:"Mostrar todas as opções disponíveis"}
+      ));
   return {
     embeds: [new EmbedBuilder().setTitle("👑 PAINEL ADMINISTRATIVO • PHZINNN")
       .setDescription(`Painel exclusivo do dono para **${client.guilds.cache.get(String(guildId||""))?.name||"este servidor"}**. Tipo atual: **${({organization:"Organização",store:"Loja",community:"Comunidade",custom:"Personalizado"})[serverProfile(guildId)?.type]||"não escolhido"}**.`)
@@ -1866,14 +1875,7 @@ function ownerPanel(guildId=null) {
         { name: "🎟️ Tickets abertos (cache)", value: String(openTickets), inline: true }
       )
       .setColor(0x3155cc).setFooter({ text: "PHZINNN • Acesso exclusivo do dono" })],
-    components: [new ActionRowBuilder().addComponents(
-      new StringSelectMenuBuilder().setCustomId("owner-server-type").setPlaceholder("🏷️ Definir o tipo deste servidor").addOptions(
-        {label:"Organização",value:"organization",description:"Divulgação, equipe, lives e segurança"},
-        {label:"Loja",value:"store",description:"Produtos, pedidos, pagamentos e estoque"},
-        {label:"Comunidade",value:"community",description:"Boas-vindas, verificação e moderação"},
-        {label:"Personalizado",value:"custom",description:"Mostrar todas as opções disponíveis"}
-      )
-    ),new ActionRowBuilder().addComponents(
+    components: [serverTypeRow,new ActionRowBuilder().addComponents(
       new StringSelectMenuBuilder().setCustomId("owner-panel-action").setPlaceholder("💎 Escolha uma área do painel").addOptions(...(
         (serverProfile(guildId)?.type?[
         { label: "Gerenciar produtos", description: "Criar, cadastrar em lote, editar e excluir", value: "manage-products", emoji: "📦" },
@@ -4278,6 +4280,10 @@ client.on("interactionCreate", async interaction => {
       if(action==="include")v3Data.excludedRevenueProductIds=v3Data.excludedRevenueProductIds.filter(id=>id!==product.id);
       saveV3();addOwnerLog(interaction,action==="exclude"?"Excluir produto das rendas":"Incluir produto nas rendas",`${product.name} (${product.id})`);
       return replyAfterSelectReset(interaction,{content:action==="exclude"?`✅ **${product.name}** não contará mais nos totais de renda. Os pedidos continuam no histórico.`:`✅ **${product.name}** voltou a contar nos totais de renda.`,ephemeral:true});
+    }
+    if(interaction.isButton()&&interaction.customId==="owner-server-type-edit"){
+      if(!isOwner(interaction.user.id))return interaction.reply({content:"⛔ Somente o dono pode mudar o tipo deste servidor.",ephemeral:true});
+      return interaction.update(ownerPanel(interaction.guildId,true));
     }
     if(interaction.isStringSelectMenu()&&interaction.customId==="owner-server-type"){
       if(!isOwner(interaction.user.id))return replyAfterSelectReset(interaction,{content:"⛔ Somente o dono pode mudar o tipo deste servidor.",ephemeral:true});
