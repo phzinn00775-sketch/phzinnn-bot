@@ -2,6 +2,7 @@ const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
 const http = require("http");
+const zlib = require("zlib");
 const nodemailer = require("nodemailer");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 
@@ -1111,6 +1112,46 @@ function backupNow() {
   }
   v3Data.lastBackupAt=new Date().toISOString(); saveV3(); const old=fs.readdirSync(backupDir).filter(n=>n.startsWith("backup-")).sort(); for(const name of old.slice(0,Math.max(0,old.length-30))) fs.rmSync(path.join(backupDir,name),{recursive:true,force:true}); return target;
 }
+const storeBackupFileName="phzinnn-loja-backup.json.gz",storeBackupBusyGuilds=new Set();let storeBackupTimer=null;
+const storeBackupStateFiles=[...new Set([...backupFiles,"polls.json","dashboard-admin-sessions.json"])];
+function storeBackupTag(guildId,active=true){return `PHZINNN:STORE-BACKUP:${String(guildId)}:${active?"active":"paused"}`;}
+function storeBackupConfig(guildId){botSettings.storeBackups=botSettings.storeBackups&&typeof botSettings.storeBackups==="object"?botSettings.storeBackups:{};return botSettings.storeBackups[String(guildId)]||null;}
+function storeBackupPrivateOverwrites(guild){return [{id:guild.roles.everyone.id,deny:[PermissionsBitField.Flags.ViewChannel]},{id:ownerId,allow:[PermissionsBitField.Flags.ViewChannel,PermissionsBitField.Flags.ReadMessageHistory,PermissionsBitField.Flags.SendMessages,PermissionsBitField.Flags.AttachFiles]},{id:client.user.id,allow:[PermissionsBitField.Flags.ViewChannel,PermissionsBitField.Flags.ReadMessageHistory,PermissionsBitField.Flags.SendMessages,PermissionsBitField.Flags.AttachFiles,PermissionsBitField.Flags.ManageChannels]}];}
+async function ensureStoreBackupChannel(guild){
+  if(!guild)throw new Error("Servidor não encontrado.");await guild.channels.fetch().catch(()=>null);const config=storeBackupConfig(guild.id);let channel=config?.channelId?await guild.channels.fetch(String(config.channelId)).catch(()=>null):null;channel=channel||guild.channels.cache.find(item=>item.type===ChannelType.GuildText&&String(item.topic||"").startsWith(`PHZINNN:STORE-BACKUP:${guild.id}:`))||null;
+  if(!channel){channel=await guild.channels.create({name:"backup-da-loja",type:ChannelType.GuildText,topic:storeBackupTag(guild.id,true),permissionOverwrites:storeBackupPrivateOverwrites(guild),reason:"Canal privado para backup automático da loja PHZINNN"});}
+  if(channel.type!==ChannelType.GuildText)throw new Error("O canal de backup precisa ser um canal de texto.");
+  await channel.permissionOverwrites.set(storeBackupPrivateOverwrites(guild)).catch(error=>{throw new Error("Não consegui restringir o canal de backup ao dono e ao bot: "+error.message);});
+  await channel.setTopic(storeBackupTag(guild.id,config?.active!==false)).catch(()=>{});
+  botSettings.storeBackups=botSettings.storeBackups||{};botSettings.storeBackups[guild.id]={...(config||{}),guildId:guild.id,channelId:channel.id,active:config?.active!==false,configuredAt:config?.configuredAt||new Date().toISOString()};saveBotSettings();return channel;
+}
+async function collectStoreBackupSnapshot(guild){
+  const media={},missingMedia=[],readLocal=(folder,name)=>{const safe=path.basename(String(name||""));if(!safe||safe!==name)return null;const file=path.join(dataDir,folder,safe);try{return fs.readFileSync(file);}catch{return null;}};
+  const addMedia=(key,fileName,contentType,buffer)=>{if(!Buffer.isBuffer(buffer)||!buffer.length)return;media[key]={fileName:String(fileName||key).slice(0,180),contentType:String(contentType||"application/octet-stream").slice(0,100),base64:buffer.toString("base64")};};
+  // Include every locally saved banner, including older files still referenced by a panel.
+  const mediaTypeForName=name=>({".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".gif":"image/gif",".webp":"image/webp",".mp4":"video/mp4",".webm":"video/webm",".mov":"video/quicktime"}[path.extname(String(name||"")).toLowerCase()]||"application/octet-stream");
+  for(const folder of ["store-banners","welcome-banners","coupon-banners"]){const directory=dataPath(folder);if(!fs.existsSync(directory))continue;for(const name of fs.readdirSync(directory)){const fullPath=path.join(directory,name);try{if(!fs.statSync(fullPath).isFile())continue;addMedia(`${folder}/${name}`,name,mediaTypeForName(name),fs.readFileSync(fullPath));}catch(error){missingMedia.push(`Imagem ${folder}/${name}: ${String(error.message||error).slice(0,120)}`);}}}
+  for(const store of stores){if(!store.bannerFile)continue;const buffer=readLocal("store-banners",store.bannerFile);if(!buffer)missingMedia.push(`Banner da loja ${store.name||store.id}: arquivo local ausente`);}
+  if(botSettings.welcomeBannerFile&&!readLocal("welcome-banners",botSettings.welcomeBannerFile))missingMedia.push("Banner de boas-vindas: arquivo local ausente");
+  const seenDeliveries=new Set();
+  for(const product of products){const delivery=product.fileDelivery;if(!delivery?.channelId||!delivery?.messageId)continue;const key=`${delivery.channelId}:${delivery.messageId}`;if(seenDeliveries.has(key))continue;seenDeliveries.add(key);try{const channel=await client.channels.fetch(String(delivery.channelId)),message=channel?.isTextBased()?await channel.messages.fetch(String(delivery.messageId)):null,attachment=message?.attachments?.first();if(!attachment)throw new Error("arquivo não encontrado");const response=await fetch(attachment.url,{signal:AbortSignal.timeout(20000)});if(!response.ok)throw new Error(`HTTP ${response.status}`);addMedia(`product-delivery-${product.id}`,attachment.name||delivery.fileName||"produto-download",attachment.contentType||delivery.contentType,Buffer.from(await response.arrayBuffer()));}catch(error){missingMedia.push(`Arquivo de entrega de ${product.name||product.id}: ${String(error.message||error).slice(0,120)}`);}}
+  const stateFiles={};for(const name of storeBackupStateFiles){const file=dataPath(name);if(!fs.existsSync(file))continue;try{stateFiles[name]=JSON.parse(fs.readFileSync(file,"utf8"));}catch(error){throw new Error(`Não consegui ler ${name}: ${error.message}`);}}
+  return {format:"PHZINNN_STORE_BACKUP_V1",createdAt:new Date().toISOString(),server:{id:guild.id,name:guild.name},media,missingMedia,stateFiles};
+}
+async function findStoreBackupMessage(channel,config){let message=config?.messageId?await channel.messages.fetch(String(config.messageId)).catch(()=>null):null;if(message?.author?.id===client.user.id)return message;const recent=await channel.messages.fetch({limit:50}).catch(()=>null);return [...(recent?.values()||[])].find(item=>item.author?.id===client.user.id&&item.attachments.some(file=>file.name===storeBackupFileName))||null;}
+async function runStoreBackupForGuild(guildId,{force=false}={}){
+  const id=String(guildId||"");if(!id||storeBackupBusyGuilds.has(id))return {skipped:true};const config=storeBackupConfig(id);if(!config||(!force&&!config.active))return {skipped:true};storeBackupBusyGuilds.add(id);
+  try{const guild=client.guilds.cache.get(id);if(!guild)throw new Error("O bot não está mais neste servidor.");const channel=await ensureStoreBackupChannel(guild),liveConfig=storeBackupConfig(id),snapshot=await collectStoreBackupSnapshot(guild),buffer=zlib.gzipSync(Buffer.from(JSON.stringify(snapshot),"utf8"),{level:6});if(buffer.length>9*1024*1024)throw new Error(`O backup compactado ficou com ${(buffer.length/1024/1024).toFixed(1)} MB, acima do limite seguro de 9 MB. Reduza ou divida arquivos de entrega/imagens.`);
+    const payload={content:`🔒 **Backup completo da loja — ${guild.name}**\nAtualizado: <t:${Math.floor(Date.now()/1000)}:F> • produtos: ${products.length} • lojas: ${stores.length} • mídias incluídas: ${Object.keys(snapshot.media).length}${snapshot.missingMedia.length?` • mídias indisponíveis: ${snapshot.missingMedia.length}`:""}\n\`PHZINNN-STORE-BACKUP:${guild.id}\``,attachments:[],files:[{attachment:buffer,name:storeBackupFileName}],allowedMentions:{parse:[]}};
+    let message=await findStoreBackupMessage(channel,liveConfig);if(message)message=await message.edit(payload);else message=await channel.send(payload);liveConfig.channelId=channel.id;liveConfig.messageId=message.id;liveConfig.lastBackupAt=new Date().toISOString();liveConfig.lastError="";liveConfig.lastMissingMedia=snapshot.missingMedia;saveBotSettings();return {message,channel,bytes:buffer.length,mediaCount:Object.keys(snapshot.media).length,missingMedia:snapshot.missingMedia};
+  }catch(error){const current=storeBackupConfig(id)||config;current.lastError=String(error.message||error).slice(0,500);current.lastAttemptAt=new Date().toISOString();saveBotSettings();throw error;}finally{storeBackupBusyGuilds.delete(id);}
+}
+function startStoreBackupScheduler(){if(storeBackupTimer)clearInterval(storeBackupTimer);const active=Object.entries(botSettings.storeBackups||{}).filter(([,config])=>config?.active);if(!active.length){storeBackupTimer=null;return;}storeBackupTimer=setInterval(()=>{for(const [guildId] of Object.entries(botSettings.storeBackups||{}))if(storeBackupConfig(guildId)?.active)runStoreBackupForGuild(guildId).catch(error=>{const config=storeBackupConfig(guildId);if(config?.lastLoggedError!==error.message){console.warn(`Backup da loja falhou em ${guildId}:`,error.message);config.lastLoggedError=error.message;saveBotSettings();}});},10*1000);storeBackupTimer.unref?.();}
+async function recoverStoreBackupsFromDiscord(){
+  botSettings.storeBackups=botSettings.storeBackups&&typeof botSettings.storeBackups==="object"?botSettings.storeBackups:{};let changed=false;
+  for(const guild of client.guilds.cache.values()){await guild.channels.fetch().catch(()=>null);const channel=guild.channels.cache.find(item=>item.type===ChannelType.GuildText&&String(item.topic||"").startsWith(`PHZINNN:STORE-BACKUP:${guild.id}:`));if(!channel)continue;const config=storeBackupConfig(guild.id)||{},active=String(channel.topic||"").endsWith(":paused")?false:config.active!==false;const message=await findStoreBackupMessage(channel,config);botSettings.storeBackups[guild.id]={...config,guildId:guild.id,channelId:channel.id,messageId:message?.id||config.messageId||"",active};changed=true;}
+  if(changed)saveBotSettings();startStoreBackupScheduler();
+}
 function startDashboard() {
   if (global.__phzinnDashboard) return global.__phzinnDashboard;
   const publicDashboard=String(process.env.DASHBOARD_PUBLIC||"").trim().toLowerCase()==="true";
@@ -1634,6 +1675,8 @@ const commands = [
   new SlashCommandBuilder().setName("backup-gerador").setDescription("Salvar e recuperar os dados do gerador no Discord (dono)")
     .addStringOption(o=>o.setName("acao").setDescription("Configurar canal, salvar agora, restaurar ou ver status").setRequired(true).addChoices({name:"Configurar canal privado",value:"configurar"},{name:"Salvar backup agora",value:"agora"},{name:"Restaurar se o banco estiver vazio",value:"restaurar"},{name:"Status",value:"status"}))
     .addChannelOption(o=>o.setName("canal").setDescription("Canal privado para guardar os backups (use ao configurar)").addChannelTypes(ChannelType.GuildText).setRequired(false)),
+  new SlashCommandBuilder().setName("backup-loja").setDescription("Salvar a loja, produtos, imagens e configurações de um servidor (dono)")
+    .addStringOption(o=>o.setName("acao").setDescription("Escolher servidor e configurar, salvar agora, pausar ou consultar").setRequired(true).addChoices({name:"Configurar backup automático",value:"configurar"},{name:"Salvar agora",value:"agora"},{name:"Status",value:"status"},{name:"Pausar backup",value:"pausar"})),
   new SlashCommandBuilder().setName("painel-usuario").setDescription("Criar ou atualizar o canal do painel do usuário (dono)"),
   new SlashCommandBuilder().setName("banner-loja").setDescription("Definir a imagem do banner de uma loja (dono)")
     .addStringOption(o => o.setName("loja").setDescription("Loja que receberá a imagem").setRequired(true).addChoices(...stores.slice(0, 25).map(st => ({ name: st.name.slice(0, 100), value: st.name.slice(0, 100) }))))
@@ -1721,7 +1764,6 @@ const commands = [
   new SlashCommandBuilder().setName("comparar-lojas").setDescription("Comparar catálogo da sua loja com concorrentes cadastrados (dono)"),
   new SlashCommandBuilder().setName("definir-meta").setDescription("Definir meta de vendas de um vendedor (dono)").addUserOption(o=>o.setName("vendedor").setDescription("Vendedor").setRequired(true)).addIntegerOption(o=>o.setName("valor").setDescription("Meta em reais").setMinValue(1).setRequired(true)),
   new SlashCommandBuilder().setName("notificacoes").setDescription("Ativar ou desativar notificações privadas").addBooleanOption(o=>o.setName("ativadas").setDescription("Receber atualizações e avisos recorrentes por DM").setRequired(true)),
-  new SlashCommandBuilder().setName("backup-loja").setDescription("Criar backup imediato dos dados da loja (dono)"),
   new SlashCommandBuilder().setName("backup-produtos").setDescription("Baixar backup portátil de produtos e lojas (dono)"),
   new SlashCommandBuilder().setName("restaurar-produtos").setDescription("Importar produtos e lojas de um backup JSON (dono)").addAttachmentOption(o=>o.setName("arquivo").setDescription("Arquivo criado por /backup-produtos").setRequired(true)),
   new SlashCommandBuilder().setName("configurar-canais").setDescription("Criar e conectar automaticamente os canais da loja (dono)"),
@@ -2824,6 +2866,7 @@ async function rotateGuildInvite(guild){
 client.once("ready", async () => {
   if(String(process.env.DASHBOARD_PUBLIC||"").trim().toLowerCase()==="true")try{startDashboard();}catch(error){console.error("Não consegui iniciar o painel web público:",error.message);}
   startKeyGeneratorBackup();
+  recoverStoreBackupsFromDiscord().catch(error=>console.warn("Não consegui recuperar a configuração dos backups de loja:",error.message));
   console.log(`Conectado como ${client.user.tag} (ID: ${client.user.id})`);
   for(const [guildId,config] of Object.entries(botSettings.automaticKeyGeneration||{}).filter(([,entry])=>entry?.active))try{startAutomaticKeyGeneration(guildId);}catch(error){config.active=false;config.lastError=error.message;config.pausedAt=new Date().toISOString();saveBotSettings();console.warn(`Geração automática de keys pausada ao iniciar (${guildId}):`,error.message);}
   const queueCleanup=clearOrgWaitingQueuesOnRestart();if(queueCleanup.clearedQueues)console.log(`Filas limpas ao reiniciar: ${queueCleanup.clearedPlayers} jogador(es) removido(s) de ${queueCleanup.clearedQueues} fila(s); ${queueCleanup.refunded} aposta(s) antiga(s) devolvida(s).`);
@@ -3123,6 +3166,12 @@ client.on("interactionCreate", async interaction => {
         await interaction.deferReply({ephemeral:true});
         config=botSettings.automaticKeyGeneration[guildId]={...(config||{}),channelId:channel.id,expiresInHours:expiry||Number(config?.expiresInHours)||keyGeneratorDefaultExpiryHours,active:true,intervalMs:25000};
         try{startAutomaticKeyGeneration(guildId);addOwnerLog(interaction,"Iniciar geração automática de keys",`#${channel.name} • a cada 25 segundos • validade ${formatKeyDuration(config.expiresInHours)}`);return interaction.editReply({content:`✅ Geração automática iniciada em ${channel}. Vou publicar uma key agora e depois outra a cada **25 segundos**. Validade: **${formatKeyDuration(config.expiresInHours)}**. Cada key consome 1 crédito da conta de revendedor. Use \`/gerar-keys-automaticas acao:Parar\` para interromper.`});}catch(error){config.active=false;config.lastError=error.message;saveBotSettings();return interaction.editReply({content:`❌ Não iniciei a rotina: ${error.message}`});}
+      }
+      if(interaction.commandName==="backup-loja"){
+        if(!isOwner(interaction.user.id))return interaction.reply({content:"⛔ Somente o dono pode configurar o backup da loja.",ephemeral:true});
+        const action=interaction.options.getString("acao",true),guilds=[...client.guilds.cache.values()].slice(0,25);if(!guilds.length)return interaction.reply({content:"O bot ainda não está conectado a nenhum servidor.",ephemeral:true});
+        const row=new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`store-backup-guild:${action}`).setPlaceholder("Selecione o servidor Discord").addOptions(guilds.map(guild=>({label:String(guild.name||"Servidor").slice(0,100),value:guild.id,description:`ID ${guild.id}`}))));
+        return interaction.reply({content:`🗄️ **Backup completo da loja**\nEscolha o servidor. Cada servidor mantém seu próprio canal e sua própria mensagem de backup.`,components:[row],ephemeral:true});
       }
       if(interaction.commandName==="backup-gerador"){
         if(!isOwner(interaction.user.id))return interaction.reply({content:"⛔ Somente o dono pode controlar o backup do gerador.",ephemeral:true});
@@ -3667,10 +3716,6 @@ client.on("interactionCreate", async interaction => {
       }
       if (interaction.commandName === "notificacoes") {
         const enabled=interaction.options.getBoolean("ativadas");v3Data.notifications[interaction.user.id]=enabled;saveV3();return interaction.reply({content:enabled?"🔔 Notificações privadas ativadas.":"🔕 Notificações privadas desativadas.",ephemeral:true});
-      }
-      if (interaction.commandName === "backup-loja") {
-        if(!isOwner(interaction.user.id))return interaction.reply({content:"Somente o dono pode criar backups.",ephemeral:true});
-        const target=backupNow();return interaction.reply({content:`✅ Backup criado em \`backups/${path.basename(target)}\`. Foram incluídos dados JSON da loja; o arquivo .env e tokens não são copiados.`,ephemeral:true});
       }
       if (interaction.commandName === "backup-produtos") {
         if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔ Somente o dono pode exportar o catálogo.", ephemeral: true });
@@ -4280,6 +4325,25 @@ client.on("interactionCreate", async interaction => {
       if(action==="include")v3Data.excludedRevenueProductIds=v3Data.excludedRevenueProductIds.filter(id=>id!==product.id);
       saveV3();addOwnerLog(interaction,action==="exclude"?"Excluir produto das rendas":"Incluir produto nas rendas",`${product.name} (${product.id})`);
       return replyAfterSelectReset(interaction,{content:action==="exclude"?`✅ **${product.name}** não contará mais nos totais de renda. Os pedidos continuam no histórico.`:`✅ **${product.name}** voltou a contar nos totais de renda.`,ephemeral:true});
+    }
+    if(interaction.isStringSelectMenu()&&interaction.customId.startsWith("store-backup-guild:")){
+      if(!isOwner(interaction.user.id))return replyAfterSelectReset(interaction,{content:"⛔ Somente o dono pode controlar os backups da loja.",ephemeral:true});
+      const action=interaction.customId.split(":")[1],guildId=String(interaction.values[0]||""),guild=client.guilds.cache.get(guildId);if(!guild)return replyAfterSelectReset(interaction,{content:"O bot não está conectado ao servidor selecionado.",ephemeral:true});
+      await interaction.deferUpdate();
+      try{
+        if(action==="configurar"){
+          const channel=await ensureStoreBackupChannel(guild),config=storeBackupConfig(guildId);config.active=true;config.lastError="";await channel.setTopic(storeBackupTag(guildId,true)).catch(()=>{});saveBotSettings();const result=await runStoreBackupForGuild(guildId,{force:true});startStoreBackupScheduler();return interaction.editReply({content:`✅ Backup configurado para **${guild.name}** em <#${channel.id}>. Há uma única mensagem com o arquivo completo, atualizada a cada **10 segundos**.${result?.missingMedia?.length?`\n⚠️ ${result.missingMedia.length} mídia(s) não puderam ser incluídas; consulte /backup-loja → Status.`:""}`,components:[]});
+        }
+        const config=storeBackupConfig(guildId);
+        if(action==="status")return interaction.editReply({content:`🗄️ **Backup de ${guild.name}**\nCanal: ${config?.channelId?`<#${config.channelId}>`:"não configurado"}\nMensagem: ${config?.messageId?`[abrir](https://discord.com/channels/${guildId}/${config.channelId}/${config.messageId})`:"ainda não criada"}\nRotina: ${config?.active?"ativa • atualiza a cada 10 segundos":"pausada ou não configurada"}\nÚltimo salvamento: ${config?.lastBackupAt?new Date(config.lastBackupAt).toLocaleString("pt-BR"):"ainda não salvo"}${config?.lastError?`\nÚltimo erro: ${config.lastError}`:""}${config?.lastMissingMedia?.length?`\nMídias indisponíveis: ${config.lastMissingMedia.length}`:""}`,components:[]});
+        if(action==="pausar"){
+          if(!config)return interaction.editReply({content:"Este servidor ainda não tem backup configurado.",components:[]});config.active=false;const channel=await guild.channels.fetch(String(config.channelId)).catch(()=>null);if(channel)await channel.setTopic(storeBackupTag(guildId,false)).catch(()=>{});saveBotSettings();startStoreBackupScheduler();return interaction.editReply({content:`⏸️ Backup automático pausado para **${guild.name}**. A mensagem existente e o último arquivo continuam no canal.`,components:[]});
+        }
+        if(action==="agora"){
+          if(!config?.channelId)return interaction.editReply({content:"Configure primeiro com /backup-loja → Configurar backup automático.",components:[]});const result=await runStoreBackupForGuild(guildId,{force:true});return interaction.editReply({content:result?.skipped?"⚠️ O backup já está sendo atualizado; aguarde alguns segundos.":`✅ Backup de **${guild.name}** atualizado em <#${config.channelId}>. ${result?.missingMedia?.length?`${result.missingMedia.length} mídia(s) indisponíveis.`:"Produtos, configurações e mídias foram incluídos."}`,components:[]});
+        }
+        return interaction.editReply({content:"Ação de backup desconhecida.",components:[]});
+      }catch(error){return interaction.editReply({content:`❌ Não consegui concluir o backup de **${guild.name}**: ${error.message}`,components:[]});}
     }
     if(interaction.isButton()&&interaction.customId==="owner-server-type-edit"){
       if(!isOwner(interaction.user.id))return interaction.reply({content:"⛔ Somente o dono pode mudar o tipo deste servidor.",ephemeral:true});
