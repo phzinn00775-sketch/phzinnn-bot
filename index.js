@@ -386,8 +386,9 @@ async function createMercadoPagoPixOrder({orderId,amountCents,payerEmail,descrip
   const data=await response.json().catch(()=>({}));
   if(!response.ok)throw new Error(`Mercado Pago recusou a cobrança (HTTP ${response.status}): ${String(data.message||data.error||"erro sem detalhes").slice(0,180)}`);
   const payment=data.transactions?.payments?.[0]||{},method=payment.payment_method||{};
-  if(!data.id||!method.qr_code||!method.qr_code_base64||String(data.external_reference||"")!==String(orderId)||Math.round(Number(data.total_amount)*100)!==Number(amountCents))throw new Error("O Mercado Pago retornou dados de cobrança incompletos ou divergentes.");
-  return {id:String(data.id),paymentId:String(payment.id||""),status:String(data.status||payment.status||"pending"),qrCode:String(method.qr_code),qrBase64:String(method.qr_code_base64),ticketUrl:String(method.ticket_url||"")};
+  if(!data.id||!method.qr_code||String(data.external_reference||"")!==String(orderId)||Math.round(Number(data.total_amount)*100)!==Number(amountCents))throw new Error("O Mercado Pago retornou dados de cobrança incompletos ou divergentes.");
+  const qrImage=await QRCode.toBuffer(String(method.qr_code),{type:"png",width:600,margin:4,errorCorrectionLevel:"M"});
+  return {id:String(data.id),paymentId:String(payment.id||""),status:String(data.status||payment.status||"pending"),qrCode:String(method.qr_code),qrBase64:qrImage.toString("base64"),ticketUrl:String(method.ticket_url||"")};
 }
 async function getMercadoPagoOrder(order){
   if(!mercadoPagoAccessToken||!order?.mpOrderId)return null;
@@ -2068,7 +2069,9 @@ function storePanel(storeId = null, page = 0, category = null) {
   const options = pageProducts.map(p => ({ label: String(p.name).slice(0,100), description: `${productServiceStatusLabel(p)} • ${money(p.cents)} • ${stockLabel(p)}`.slice(0,100), value: p.id }));
   if (page > 0) options.unshift({label:"⬅️ Produtos anteriores",description:`Página ${page}/${pageCount}`,value:`__page:${page-1}`});
   if (page < pageCount - 1) options.push({label:"➡️ Mais produtos",description:`Página ${page + 2}/${pageCount}`,value:`__page:${page+1}`});
-  const components = options.length ? [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`store-product-select:${storeId}:${page}`).setPlaceholder("📦 selecionar um produto").addOptions(options))] : [];
+  const components = options.length===1 && pageProducts.length===1
+    ? [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`store-add-product:${storeId}:${page}`).setLabel(`📦 ${pageProducts[0].name}`.slice(0,80)).setStyle(ButtonStyle.Primary))]
+    : options.length ? [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`store-product-select:${storeId}:${page}`).setPlaceholder("📦 selecionar um produto").addOptions(options))] : [];
   return { embeds: [embed], components, ...(localBanner ? { files: [localBanner.file] } : {}) };
 }
 function rememberStorePanel(guildId, channelId, messageId, storeId = null) {
@@ -2152,7 +2155,7 @@ async function discoverStorePanels(guild) {
         for (const message of messages.values()) {
           if (message.author?.id !== client.user.id || !message.components?.length) continue;
           const ids = message.components.flatMap(row => row.components || []).map(component => String(component.customId || component.data?.custom_id || ""));
-          const isStorePanel = ids.some(id => id === "public-store-select" || id === "public-store-back" || id.startsWith("store-category-select:") || id.startsWith("store-search:") || id.startsWith("store-product-select:") || id.startsWith("store-page:"));
+          const isStorePanel = ids.some(id => id === "public-store-select" || id === "public-store-back" || id.startsWith("store-category-select:") || id.startsWith("store-search:") || id.startsWith("store-product-select:") || id.startsWith("store-add-product:") || id.startsWith("store-page:"));
           if (!isStorePanel || refs[message.id]) continue;
           const selectionId = ids.find(id => id.startsWith("store-category-select:") || id.startsWith("store-search:") || id.startsWith("store-product-select:") || id.startsWith("store-page:"));
           const storeId = selectionId ? selectionId.split(":")[1] : null;
@@ -2464,6 +2467,7 @@ function userPanel() {
         new ButtonBuilder().setCustomId("user-orders").setLabel("🧾 Minhas compras").setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId("open-downloads").setLabel("📥 Reenviar download").setStyle(ButtonStyle.Success),
         new ButtonBuilder().setCustomId("user-cart").setLabel("🛒 Carrinho").setStyle(ButtonStyle.Secondary)
+        ,new ButtonBuilder().setCustomId("user-payment-email").setLabel("📧 Salvar e-mail Pix").setStyle(ButtonStyle.Secondary)
       ),
       new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId("user-favorites").setLabel("⭐ Favoritos").setStyle(ButtonStyle.Secondary),
@@ -2783,7 +2787,31 @@ async function saveTicketTranscript(channel, closedBy) {
   if(logChannel?.isTextBased())await logChannel.send({content:`📄 Transcrição do ticket **#${channel.name}**, fechado por ${closedByMention}.`,files:[{attachment:filePath,name:fileName}]}).catch(error=>console.warn("Não consegui anexar a transcrição no canal de logs:",error.message));
   return {fileName,filePath,messageCount:messages.length};
 }
-function paymentEmailModal(customId="mp-checkout-cart") { const modal=new ModalBuilder().setCustomId(customId).setTitle("Pagamento Pix automático");modal.addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId("payer-email").setLabel("Seu e-mail para a cobrança Pix").setPlaceholder("voce@exemplo.com").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(254)));return modal; }
+function savedPaymentEmail(userId){return String(v3Data.buyerPaymentEmails?.[String(userId)]||"");}
+function validPaymentEmail(email){return email.length<=254&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);}
+function savePaymentEmail(userId,email){v3Data.buyerPaymentEmails=v3Data.buyerPaymentEmails||{};v3Data.buyerPaymentEmails[String(userId)]=email;saveV3();}
+function paymentEmailModal(customId="mp-checkout-cart",current="") {
+  const input=new TextInputBuilder().setCustomId("payer-email").setLabel("E-mail Pix (salvo para próximas compras)").setPlaceholder("voce@exemplo.com").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(254);
+  if(current)input.setValue(current);
+  return new ModalBuilder().setCustomId(customId).setTitle("E-mail para pagamento Pix").addComponents(new ActionRowBuilder().addComponents(input));
+}
+async function checkoutWithSavedEmail(interaction,target){
+  const email=savedPaymentEmail(interaction.user.id);
+  if(!validPaymentEmail(email))return interaction.showModal(paymentEmailModal("mp-checkout:"+target));
+  if(target==="cart"){
+    const cart=cartFor(interaction.user.id);
+    if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});
+    if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});
+    return createCartTicket(interaction,cart,"",email);
+  }
+  if(target.startsWith("product:")){
+    const product=productById(target.slice("product:".length));
+    if(!product||availableStock(product)<=0)return interaction.reply({content:"Produto indisponível.",ephemeral:true});
+    if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});
+    return createTicket(interaction,"sale",product,"",email);
+  }
+  return interaction.reply({content:"Checkout inválido.",ephemeral:true});
+}
 async function createTicket(interaction, type, product = null, explanation = "", payerEmail = "") {
   // Confirma a interação imediatamente para evitar DiscordAPIError[10062] (Unknown interaction)
   // enquanto o Discord cria o canal privado e o bot publica as mensagens.
@@ -3143,8 +3171,37 @@ async function replyAfterSelectReset(interaction, payload) {
   return interaction.reply(payload);
 }
 
+async function addSelectedStoreProduct(interaction,storeId,productId){
+  const product=productById(productId);
+  if(!product||product.storeId!==storeId)return interaction.reply({content:"Produto não encontrado. Atualize a loja.",ephemeral:true});
+  if(availableStock(product)<=0)return interaction.reply({content:"📦 Este produto está sem estoque no momento!",components:[new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`stock-alert:${product.id}`).setLabel("🔔 Me avise quando tiver estoque").setStyle(ButtonStyle.Secondary))],ephemeral:true});
+  rememberStorePanel(interaction.guildId,interaction.channelId,interaction.message.id,storeId);
+  if(interaction.isStringSelectMenu()){
+    const components=interaction.message.components.map(row=>({type:1,components:row.components.map(component=>{
+      const data=component.toJSON();
+      if(data.custom_id!==interaction.customId)return data;
+      const base=interaction.customId.split(":").slice(0,3).join(":");
+      return {...data,custom_id:base+":"+crypto.randomBytes(4).toString("hex")};
+    })}));
+    await interaction.update({components});
+  }else await interaction.deferUpdate();
+  try{
+    const result=await addProductToCartChannel(interaction.guild,interaction.user,product,1);
+    if(result.duplicate)return interaction.followUp({content:`ℹ️ **${product.name}** já está no seu carrinho. Para alterar a quantidade, use a opção do carrinho.`,ephemeral:true});
+    const components=result.firstItem?[new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel("🛒 Ir para o carrinho").setStyle(ButtonStyle.Link).setURL(`https://discord.com/channels/${interaction.guildId}/${result.channel.id}`))]:[];
+    return interaction.followUp({content:`✅ **${product.name}** foi adicionado ao seu carrinho.`,...(components.length?{components}:{}),ephemeral:true});
+  }catch(error){return interaction.followUp({content:`❌ Não consegui abrir seu carrinho: ${error.message}`,ephemeral:true});}
+}
+
 client.on("interactionCreate", async interaction => {
   try {
+    if(interaction.isButton()&&interaction.customId.startsWith("store-add-product:")){
+      const [,storeId,pageRaw]=interaction.customId.split(":");
+      const list=productsForStore(storeId),page=Number(pageRaw)||0;
+      const product=list[page*23];
+      if(list.length!==1||!product)return interaction.reply({content:"A loja foi alterada. Aguarde a atualização do painel.",ephemeral:true});
+      return addSelectedStoreProduct(interaction,storeId,product.id);
+    }
     if(interaction.isButton?.()&&interaction.customId==="free-key-claim"){
       if(!interaction.guildId)return interaction.reply({content:"Use este botão dentro do servidor da campanha.",ephemeral:true});
       const lockKey=String(interaction.guildId),panel=botSettings.freeKeyPanels?.[lockKey];
@@ -3669,7 +3726,7 @@ client.on("interactionCreate", async interaction => {
         if(sub==="finalizar"){
           if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});
           if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});
-          return interaction.showModal(paymentEmailModal("mp-checkout:cart"));
+          return checkoutWithSavedEmail(interaction,"cart");
         }
       }
       if (interaction.commandName === "vip" || interaction.commandName === "meunivel") {
@@ -4170,18 +4227,7 @@ client.on("interactionCreate", async interaction => {
       const [, selectedStoreId, pageRaw] = interaction.customId.split(":");
       const selected=String(interaction.values[0]||"");
       if(selected.startsWith("__page:")){rememberStorePanel(interaction.guildId,interaction.channelId,interaction.message.id,selectedStoreId);return interaction.update(storePanel(selectedStoreId,Number(selected.slice(7))||0));}
-      const p = productById(selected);
-      if (!p || p.storeId !== selectedStoreId) return replyAfterSelectReset(interaction, { content: "Produto não encontrado. Avise um ADM.", ephemeral: true });
-      const remaining = availableStock(p);
-      if(remaining<=0)return replyAfterSelectReset(interaction,{content:"📦 Este produto está sem estoque no momento!",components:[new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`stock-alert:${p.id}`).setLabel("🔔 Me avise quando tiver estoque").setStyle(ButtonStyle.Secondary))],ephemeral:true});
-      rememberStorePanel(interaction.guildId,interaction.channelId,interaction.message.id,selectedStoreId);
-      await interaction.deferUpdate();
-      try{
-        const result=await addProductToCartChannel(interaction.guild,interaction.user,p,1);
-        if(result.duplicate)return interaction.followUp({content:`ℹ️ **${p.name}** já está no seu carrinho e não foi adicionado outra vez. Para mudar a quantidade, use a opção de editar o produto dentro do carrinho.`,ephemeral:true});
-        const components=result.firstItem?[new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel("🛒 Ir para o carrinho").setStyle(ButtonStyle.Link).setURL(`https://discord.com/channels/${interaction.guildId}/${result.channel.id}`))]:[];
-        return interaction.followUp({content:`✅ **${p.name}** foi adicionado ao seu carrinho.`,...(components.length?{components}:{}),ephemeral:true});
-      }catch(error){return interaction.followUp({content:`❌ Não consegui abrir seu carrinho: ${error.message}`,ephemeral:true});}
+      return addSelectedStoreProduct(interaction,selectedStoreId,selected);
     }
 
 
@@ -5200,9 +5246,17 @@ client.on("interactionCreate", async interaction => {
       return interaction.reply({ content: `✅ Produto criado: **${product.name}** — ${money(product.cents)} — estoque: **${quantity}** unidade(s). Ele já foi salvo na loja.`, ephemeral: true });
     }
 
+    if(interaction.isModalSubmit()&&interaction.customId==="save-payment-email"){
+      const email=interaction.fields.getTextInputValue("payer-email").trim().toLowerCase();
+      if(!validPaymentEmail(email))return interaction.reply({content:"Informe um e-mail válido.",ephemeral:true});
+      savePaymentEmail(interaction.user.id,email);
+      return interaction.reply({content:"✅ E-mail salvo para suas próximas compras Pix.",ephemeral:true});
+    }
     if(interaction.isModalSubmit()&&interaction.customId.startsWith("mp-checkout:")){
       if(!mercadoPagoAccessToken)return interaction.reply({content:"⛔ O pagamento automático está indisponível: configure MERCADOPAGO_ACCESS_TOKEN nas variáveis do bot.",ephemeral:true});
       const payerEmail=interaction.fields.getTextInputValue("payer-email").trim(),target=interaction.customId.slice("mp-checkout:".length);
+      if(!validPaymentEmail(payerEmail))return interaction.reply({content:"Informe um e-mail válido.",ephemeral:true});
+      savePaymentEmail(interaction.user.id,payerEmail.toLowerCase());
       if(target==="cart"){const cart=cartFor(interaction.user.id);if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});return createCartTicket(interaction,cart,"",payerEmail);}
       if(target.startsWith("product:")){const product=productById(target.slice("product:".length));if(!product)return interaction.reply({content:"Produto não encontrado. Atualize a loja e tente novamente.",ephemeral:true});if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});return createTicket(interaction,"sale",product,"",payerEmail);}
       return interaction.reply({content:"Checkout inválido. Volte à loja e tente novamente.",ephemeral:true});
@@ -5218,14 +5272,14 @@ client.on("interactionCreate", async interaction => {
         const cart=cartFor(interaction.user.id);
         if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});
         if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});
-        return interaction.showModal(paymentEmailModal("mp-checkout:cart"));
+        return checkoutWithSavedEmail(interaction,"cart");
       }
       if(target.startsWith("buy:")){
         if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção e não está aceitando novas compras.",ephemeral:true});
         const product=productById(target.slice(4));
         if(!product)return interaction.reply({content:"Produto não encontrado. Avise um ADM.",ephemeral:true});
         if(availableStock(product)<=0)return interaction.reply({content:"Este produto está esgotado no momento.",ephemeral:true});
-        return interaction.showModal(paymentEmailModal(`mp-checkout:product:${product.id}`));
+        return checkoutWithSavedEmail(interaction,"product:"+product.id);
       }
     }
     if (interaction.isModalSubmit() && interaction.customId === "cart-coupon-modal") {
@@ -5588,7 +5642,7 @@ client.on("interactionCreate", async interaction => {
         if(interaction.customId==="cart-pay"){
           if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});
           if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});
-          return interaction.showModal(paymentEmailModal("mp-checkout:cart"));
+          return checkoutWithSavedEmail(interaction,"cart");
         }
         if(interaction.customId==="cart-coupon"){
           if(!cart.length)return interaction.reply({content:"Adicione um produto antes de aplicar um cupom.",ephemeral:true});
@@ -5647,6 +5701,9 @@ client.on("interactionCreate", async interaction => {
         const options=eligible.map(o=>({label:String((o.items?.[0]?.productSnapshot?.name||productById(o.productId)?.name||o.id)).slice(0,100),description:`Pedido ${o.id}`.slice(0,100),value:o.id}));
         return interaction.reply({content:"⭐ Escolha a compra que deseja avaliar:",components:[new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("user-review-order").setPlaceholder("Selecione uma compra").addOptions(options))],ephemeral:true});
       }
+      if(interaction.customId==="user-payment-email"){
+        return interaction.showModal(paymentEmailModal("save-payment-email",savedPaymentEmail(interaction.user.id)));
+      }
       if(interaction.customId==="user-cart"){
         const cart=cartFor(interaction.user.id),lines=cart.map(item=>{const p=productById(item.productId);return `• **${p?.name||"Produto removido"}** × ${item.quantity} — ${money((p?.cents||0)*item.quantity)}`;}).join("\n"),components=[],available=products.filter(p=>p.active!==false&&storeById(p.storeId)?.active!==false).slice(0,25),editable=cart.map(i=>productById(i.productId)).filter(Boolean).slice(0,25),removable=editable;
         if(available.length)components.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("user-cart-add-product").setPlaceholder("Adicionar um produto").addOptions(available.map(p=>({label:String(p.name).slice(0,100),value:p.id})))));
@@ -5659,7 +5716,7 @@ client.on("interactionCreate", async interaction => {
         v3Data.carts[interaction.user.id]=[];delete v3Data.cartCoupons[interaction.user.id];saveV3();const channel=cartChannelFor(interaction.guild,interaction.user.id);if(channel)await updateCartChannel(interaction.guild,interaction.user,channel);return interaction.reply({content:"🧹 Carrinho esvaziado.",ephemeral:true});
       }
       if(interaction.customId==="user-cart-finalize"){
-        const cart=cartFor(interaction.user.id);if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});return interaction.showModal(paymentEmailModal("mp-checkout:cart"));
+        const cart=cartFor(interaction.user.id);if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});return checkoutWithSavedEmail(interaction,"cart");
       }
       if(interaction.customId.startsWith("user-review-rate:")){
         const [,orderId,ratingRaw]=interaction.customId.split(":"),order=orders[orderId],rating=Number(ratingRaw);
@@ -5782,7 +5839,7 @@ client.on("interactionCreate", async interaction => {
         const p = productById(interaction.customId.slice(4));
         if (!p) return interaction.reply({ content: "Produto não encontrado. Avise um ADM.", ephemeral: true });
         if (availableStock(p) <= 0) return interaction.reply({ content: "⛔ Este produto está esgotado no momento.", ephemeral: true });
-        return interaction.showModal(paymentEmailModal(`mp-checkout:product:${p.id}`));
+        return checkoutWithSavedEmail(interaction,"product:"+p.id);
       }
       if (interaction.customId === "cancel-buy") {
         return interaction.update({ content: "Compra cancelada. Você pode selecionar outro produto na loja quando quiser.", embeds: [], components: [] });
