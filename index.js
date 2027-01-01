@@ -590,6 +590,8 @@ const storesFile = dataPath("stores.json");
 let stores = loadJson(storesFile, [{ id: "principal", name: "Loja Principal", active: true, bannerUrl: "" }]);
 function saveStores(storeIds = null) { saveJson(storesFile, stores); scheduleStorePanelRefresh(storeIds); }
 const productsFile = dataPath("products.json");
+const missingStoreFilesAtStartup=new Set(["products.json","stores.json"].filter(name=>!fs.existsSync(dataPath(name))));
+let storeRecoveryBlocked=missingStoreFilesAtStartup.size>0;
 const ordersFile = dataPath("orders.json");
 const pollsFile = dataPath("polls.json");
 let polls = loadJson(pollsFile, {});
@@ -1160,6 +1162,7 @@ async function collectStoreBackupSnapshot(guild){
 }
 async function findStoreBackupMessage(channel,config){let message=config?.messageId?await channel.messages.fetch(String(config.messageId)).catch(()=>null):null;if(message?.author?.id===client.user.id)return message;const recent=await channel.messages.fetch({limit:50}).catch(()=>null);return [...(recent?.values()||[])].find(item=>item.author?.id===client.user.id&&item.attachments.some(file=>file.name===storeBackupFileName))||null;}
 async function runStoreBackupForGuild(guildId,{force=false}={}){
+  if(storeRecoveryBlocked)throw new Error("Backup pausado enquanto a recuperação de lojas e produtos está pendente.");
   const id=String(guildId||"");if(!id||storeBackupBusyGuilds.has(id))return {skipped:true};const config=storeBackupConfig(id);if(!config||(!force&&!config.active))return {skipped:true};storeBackupBusyGuilds.add(id);
   try{const guild=client.guilds.cache.get(id);if(!guild)throw new Error("O bot não está mais neste servidor.");const channel=await ensureStoreBackupChannel(guild),liveConfig=storeBackupConfig(id),snapshot=await collectStoreBackupSnapshot(guild),buffer=zlib.gzipSync(Buffer.from(JSON.stringify(snapshot),"utf8"),{level:6});if(buffer.length>9*1024*1024)throw new Error(`O backup compactado ficou com ${(buffer.length/1024/1024).toFixed(1)} MB, acima do limite seguro de 9 MB. Reduza ou divida arquivos de entrega/imagens.`);
     const payload={content:`🔒 **Backup completo da loja — ${guild.name}**\nAtualizado: <t:${Math.floor(Date.now()/1000)}:F> • produtos: ${products.length} • lojas: ${stores.length} • mídias incluídas: ${Object.keys(snapshot.media).length}${snapshot.missingMedia.length?` • mídias indisponíveis: ${snapshot.missingMedia.length}`:""}\n\`PHZINNN-STORE-BACKUP:${guild.id}\``,attachments:[],files:[{attachment:buffer,name:storeBackupFileName}],allowedMentions:{parse:[]}};
@@ -1169,7 +1172,36 @@ async function runStoreBackupForGuild(guildId,{force=false}={}){
 function startStoreBackupScheduler(){if(storeBackupTimer)clearInterval(storeBackupTimer);const active=Object.entries(botSettings.storeBackups||{}).filter(([,config])=>config?.active);if(!active.length){storeBackupTimer=null;return;}storeBackupTimer=setInterval(()=>{for(const [guildId] of Object.entries(botSettings.storeBackups||{}))if(storeBackupConfig(guildId)?.active)runStoreBackupForGuild(guildId).catch(error=>{const config=storeBackupConfig(guildId);if(config?.lastLoggedError!==error.message){console.warn(`Backup da loja falhou em ${guildId}:`,error.message);config.lastLoggedError=error.message;saveBotSettings();}});},10*1000);storeBackupTimer.unref?.();}
 async function recoverStoreBackupsFromDiscord(){
   botSettings.storeBackups=botSettings.storeBackups&&typeof botSettings.storeBackups==="object"?botSettings.storeBackups:{};let changed=false;
-  for(const guild of client.guilds.cache.values()){await guild.channels.fetch().catch(()=>null);const channel=guild.channels.cache.find(item=>item.type===ChannelType.GuildText&&String(item.topic||"").startsWith(`PHZINNN:STORE-BACKUP:${guild.id}:`));if(!channel)continue;const config=storeBackupConfig(guild.id)||{},active=String(channel.topic||"").endsWith(":paused")?false:config.active!==false;const message=await findStoreBackupMessage(channel,config);botSettings.storeBackups[guild.id]={...config,guildId:guild.id,channelId:channel.id,messageId:message?.id||config.messageId||"",active};changed=true;}
+  const candidates=[];
+  for(const guild of client.guilds.cache.values()){await guild.channels.fetch().catch(()=>null);const channel=guild.channels.cache.find(item=>item.type===ChannelType.GuildText&&String(item.topic||"").startsWith(`PHZINNN:STORE-BACKUP:${guild.id}:`));if(!channel)continue;const config=storeBackupConfig(guild.id)||{},active=String(channel.topic||"").endsWith(":paused")?false:config.active!==false;const message=await findStoreBackupMessage(channel,config);if(message?.attachments?.some(file=>file.name===storeBackupFileName))candidates.push({guild,message});botSettings.storeBackups[guild.id]={...config,guildId:guild.id,channelId:channel.id,messageId:message?.id||config.messageId||"",active};changed=true;}
+  if(!candidates.length)storeRecoveryBlocked=false;
+  if(missingStoreFilesAtStartup.size&&candidates.length){
+    storeRecoveryBlocked=true;
+    for(const {guild,message} of candidates.sort((a,b)=>b.message.createdTimestamp-a.message.createdTimestamp)){
+      try{
+        const attachment=message.attachments.find(file=>file.name===storeBackupFileName);
+        const response=await fetch(attachment.url,{signal:AbortSignal.timeout(20000)});
+        if(!response.ok)throw new Error("HTTP "+response.status);
+        const snapshot=JSON.parse(zlib.gunzipSync(Buffer.from(await response.arrayBuffer()),{maxOutputLength:64*1024*1024}).toString("utf8"));
+        if(snapshot.format!=="PHZINNN_STORE_BACKUP_V1"||String(snapshot.server?.id)!==guild.id)throw new Error("Backup incompatível.");
+        const state=snapshot.stateFiles||{};
+        if(missingStoreFilesAtStartup.has("stores.json")&&Array.isArray(state["stores.json"])){
+          stores=state["stores.json"];saveJson(storesFile,stores);missingStoreFilesAtStartup.delete("stores.json");
+        }
+        if(missingStoreFilesAtStartup.has("products.json")&&Array.isArray(state["products.json"])){
+          products=state["products.json"];saveJson(productsFile,products);missingStoreFilesAtStartup.delete("products.json");
+        }
+        for(const [key,media] of Object.entries(snapshot.media||{})){
+          if(!key.startsWith("store-banners/")||!media?.base64)continue;
+          const name=key.slice("store-banners/".length);if(!name||path.basename(name)!==name)continue;
+          const directory=dataPath("store-banners"),destination=path.join(directory,name);
+          if(!fs.existsSync(destination)){fs.mkdirSync(directory,{recursive:true});fs.writeFileSync(destination,Buffer.from(media.base64,"base64"));}
+        }
+        if(!missingStoreFilesAtStartup.size){storeRecoveryBlocked=false;console.log("Lojas e produtos recuperados do backup existente.");break;}
+      }catch(error){console.warn("Não consegui recuperar o backup de loja:",error.message);}
+    }
+    if(storeRecoveryBlocked)console.warn("Backup automático pausado para preservar os arquivos antigos; recuperação incompleta.");
+  }
   if(changed)saveBotSettings();startStoreBackupScheduler();
 }
 function startDashboard() {
@@ -2069,9 +2101,7 @@ function storePanel(storeId = null, page = 0, category = null) {
   const options = pageProducts.map(p => ({ label: String(p.name).slice(0,100), description: `${productServiceStatusLabel(p)} • ${money(p.cents)} • ${stockLabel(p)}`.slice(0,100), value: p.id }));
   if (page > 0) options.unshift({label:"⬅️ Produtos anteriores",description:`Página ${page}/${pageCount}`,value:`__page:${page-1}`});
   if (page < pageCount - 1) options.push({label:"➡️ Mais produtos",description:`Página ${page + 2}/${pageCount}`,value:`__page:${page+1}`});
-  const components = options.length===1 && pageProducts.length===1
-    ? [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`store-add-product:${storeId}:${page}`).setLabel(`📦 ${pageProducts[0].name}`.slice(0,80)).setStyle(ButtonStyle.Primary))]
-    : options.length ? [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`store-product-select:${storeId}:${page}`).setPlaceholder("📦 selecionar um produto").addOptions(options))] : [];
+  const components = options.length ? [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`store-product-select:${storeId}:${page}`).setPlaceholder("📦 selecionar um produto").addOptions(options))] : [];
   return { embeds: [embed], components, ...(localBanner ? { files: [localBanner.file] } : {}) };
 }
 function rememberStorePanel(guildId, channelId, messageId, storeId = null) {
@@ -2157,7 +2187,7 @@ async function discoverStorePanels(guild) {
           const ids = message.components.flatMap(row => row.components || []).map(component => String(component.customId || component.data?.custom_id || ""));
           const isStorePanel = ids.some(id => id === "public-store-select" || id === "public-store-back" || id.startsWith("store-category-select:") || id.startsWith("store-search:") || id.startsWith("store-product-select:") || id.startsWith("store-add-product:") || id.startsWith("store-page:"));
           if (!isStorePanel || refs[message.id]) continue;
-          const selectionId = ids.find(id => id.startsWith("store-category-select:") || id.startsWith("store-search:") || id.startsWith("store-product-select:") || id.startsWith("store-page:"));
+          const selectionId = ids.find(id => id.startsWith("store-category-select:") || id.startsWith("store-search:") || id.startsWith("store-product-select:") || id.startsWith("store-add-product:") || id.startsWith("store-page:"));
           const storeId = selectionId ? selectionId.split(":")[1] : null;
           refs[message.id] = { channelId: channel.id, storeId: storeId && storeById(storeId) ? storeId : null };
           discovered++;
@@ -2657,6 +2687,12 @@ function adminPanel(storeId = null) {
 const PAYMENT_WAITING_FOR_ASSIGNEE = "**Pagamento:** Aguardando um ADM assumir este pedido. O Pix do responsável aparecerá aqui quando ele assumir.";
 const pendingSaleClaims = new Set();
 const mercadoPagoSettlementLocks=new Set();
+let mercadoPagoPolling=false;
+async function pollMercadoPagoOrders(){
+  if(mercadoPagoPolling)return;
+  mercadoPagoPolling=true;
+  try{await pollMercadoPagoOrdersBatch();}finally{mercadoPagoPolling=false;}
+}
 async function settleMercadoPagoOrder(order,remote){
   if(!order||!remote||order.confirmed||order.cancelled||String(remote.external_reference||"")!==String(order.id))return false;
   if(Math.round(Number(remote.total_amount)*100)!==Number(order.cents||0))throw new Error("O total confirmado pelo Mercado Pago não corresponde ao pedido local.");
@@ -2676,7 +2712,7 @@ async function settleMercadoPagoOrder(order,remote){
   const channel=order.channelId?await client.channels.fetch(String(order.channelId)).catch(()=>null):null;if(channel?.isTextBased()){await channel.send({content:`✅ **Pagamento aprovado automaticamente pelo Mercado Pago.** ${dmSent?`A entrega foi enviada por DM para <@${order.userId}>.`:"Não consegui enviar a DM; confira as permissões de mensagens privadas."}`,allowedMentions:{users:[String(order.userId)]}}).catch(()=>{});setTimeout(()=>channel.delete("Pagamento Pix aprovado automaticamente").catch(()=>{}),5000);}
   return true;
 }
-async function pollMercadoPagoOrders(){if(!mercadoPagoAccessToken)return;for(const order of Object.values(orders)){if(!order||order.paymentProvider!=="mercadopago"||order.confirmed||order.cancelled||!order.mpOrderId||mercadoPagoSettlementLocks.has(String(order.id)))continue;mercadoPagoSettlementLocks.add(String(order.id));try{const response=await fetch(`https://api.mercadopago.com/v1/orders/${encodeURIComponent(order.mpOrderId)}`,{headers:{Authorization:`Bearer ${mercadoPagoAccessToken}`,Accept:"application/json"},signal:AbortSignal.timeout(15000)}),remote=await response.json().catch(()=>({}));if(!response.ok)throw new Error(`HTTP ${response.status} ${String(remote.message||"").slice(0,120)}`);await settleMercadoPagoOrder(order,remote);}catch(error){const last=Date.parse(order.mpLastErrorAt||"")||0;if(Date.now()-last>5*60*1000){console.warn(`Falha verificando Pix do pedido ${order.id}:`,error.message);order.mpLastErrorAt=new Date().toISOString();saveJson(ordersFile,orders);}}finally{mercadoPagoSettlementLocks.delete(String(order.id));}}}
+async function pollMercadoPagoOrdersBatch(){if(!mercadoPagoAccessToken)return;for(const order of Object.values(orders)){if(!order||order.paymentProvider!=="mercadopago"||order.confirmed||order.cancelled||!order.mpOrderId||mercadoPagoSettlementLocks.has(String(order.id)))continue;mercadoPagoSettlementLocks.add(String(order.id));try{const response=await fetch(`https://api.mercadopago.com/v1/orders/${encodeURIComponent(order.mpOrderId)}`,{headers:{Authorization:`Bearer ${mercadoPagoAccessToken}`,Accept:"application/json"},signal:AbortSignal.timeout(15000)}),remote=await response.json().catch(()=>({}));if(!response.ok)throw new Error(`HTTP ${response.status} ${String(remote.message||"").slice(0,120)}`);await settleMercadoPagoOrder(order,remote);}catch(error){const last=Date.parse(order.mpLastErrorAt||"")||0;if(Date.now()-last>5*60*1000){console.warn(`Falha verificando Pix do pedido ${order.id}:`,error.message);order.mpLastErrorAt=new Date().toISOString();saveJson(ordersFile,orders);}}finally{mercadoPagoSettlementLocks.delete(String(order.id));}}}
 function anySellerOnDuty(){return sellerState.queue.some(id=>sellerState.online?.[id]);}
 function ticketControls(orderId, isSale, assigned=Boolean(orders[orderId]?.assignedTo)) {
   if(isSale)return [];
@@ -2944,10 +2980,10 @@ async function rotateGuildInvite(guild){
 client.once("ready", async () => {
   if(String(process.env.DASHBOARD_PUBLIC||"").trim().toLowerCase()==="true")try{startDashboard();}catch(error){console.error("Não consegui iniciar o painel web público:",error.message);}
   startKeyGeneratorBackup();
-  recoverStoreBackupsFromDiscord().catch(error=>console.warn("Não consegui recuperar a configuração dos backups de loja:",error.message));
+  await recoverStoreBackupsFromDiscord().catch(error=>console.warn("Não consegui recuperar a configuração dos backups de loja:",error.message));
   console.log(`Conectado como ${client.user.tag} (ID: ${client.user.id})`);
   refreshAutomaticPaymentTicketControls().catch(error=>console.warn("Falha ao atualizar os botões de pagamentos automáticos:",error.message));
-  if(mercadoPagoAccessToken){pollMercadoPagoOrders().catch(error=>console.error("Falha na verificação inicial dos pagamentos Mercado Pago:",error.message));const mercadoPagoTimer=setInterval(()=>pollMercadoPagoOrders().catch(error=>console.error("Falha ao verificar pagamentos Mercado Pago:",error.message)),15_000);mercadoPagoTimer.unref?.();console.log("Confirmação automática de pagamentos Mercado Pago ativada (verificação a cada 15 segundos).");}
+  if(mercadoPagoAccessToken){pollMercadoPagoOrders().catch(error=>console.error("Falha na verificação inicial dos pagamentos Mercado Pago:",error.message));const mercadoPagoTimer=setInterval(()=>pollMercadoPagoOrders().catch(error=>console.error("Falha ao verificar pagamentos Mercado Pago:",error.message)),1_000);mercadoPagoTimer.unref?.();console.log("Confirmação automática de pagamentos Mercado Pago ativada (verificação a cada 1 segundo).");}
   else console.warn("Pagamento automático desligado: configure MERCADOPAGO_ACCESS_TOKEN nas variáveis do bot.");
   for(const [guildId,config] of Object.entries(botSettings.automaticKeyGeneration||{}).filter(([,entry])=>entry?.active))try{startAutomaticKeyGeneration(guildId);}catch(error){config.active=false;config.lastError=error.message;config.pausedAt=new Date().toISOString();saveBotSettings();console.warn(`Geração automática de keys pausada ao iniciar (${guildId}):`,error.message);}
   const queueCleanup=clearOrgWaitingQueuesOnRestart();if(queueCleanup.clearedQueues)console.log(`Filas limpas ao reiniciar: ${queueCleanup.clearedPlayers} jogador(es) removido(s) de ${queueCleanup.clearedQueues} fila(s); ${queueCleanup.refunded} aposta(s) antiga(s) devolvida(s).`);
@@ -3195,13 +3231,6 @@ async function addSelectedStoreProduct(interaction,storeId,productId){
 
 client.on("interactionCreate", async interaction => {
   try {
-    if(interaction.isButton()&&interaction.customId.startsWith("store-add-product:")){
-      const [,storeId,pageRaw]=interaction.customId.split(":");
-      const list=productsForStore(storeId),page=Number(pageRaw)||0;
-      const product=list[page*23];
-      if(list.length!==1||!product)return interaction.reply({content:"A loja foi alterada. Aguarde a atualização do painel.",ephemeral:true});
-      return addSelectedStoreProduct(interaction,storeId,product.id);
-    }
     if(interaction.isButton?.()&&interaction.customId==="free-key-claim"){
       if(!interaction.guildId)return interaction.reply({content:"Use este botão dentro do servidor da campanha.",ephemeral:true});
       const lockKey=String(interaction.guildId),panel=botSettings.freeKeyPanels?.[lockKey];
