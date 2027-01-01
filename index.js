@@ -376,11 +376,30 @@ let pixSettings = loadJson(pixSettingsFile, {
 function pixReady(settings = pixSettings) {
   return Boolean(settings?.key && settings?.name && settings?.city && settings.key !== "SUA_CHAVE_PIX_AQUI" && settings.name !== "NOME DO RECEBEDOR");
 }
+const mercadoPagoAccessToken=String(process.env.MERCADOPAGO_ACCESS_TOKEN||"").trim();
+async function createMercadoPagoPixOrder({orderId,amountCents,payerEmail,description}){
+  if(!mercadoPagoAccessToken)throw new Error("MERCADOPAGO_ACCESS_TOKEN não está configurado no bot.");
+  if(!Number.isSafeInteger(Number(amountCents))||Number(amountCents)<1)throw new Error("O total do pedido precisa ser maior que zero.");
+  const amount=(Number(amountCents)/100).toFixed(2),email=String(payerEmail||"").trim().toLowerCase();
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw new Error("Informe um e-mail válido para gerar a cobrança Pix.");
+  const response=await fetch("https://api.mercadopago.com/v1/orders",{method:"POST",headers:{Authorization:`Bearer ${mercadoPagoAccessToken}`,"Content-Type":"application/json",Accept:"application/json","X-Idempotency-Key":String(orderId)},body:JSON.stringify({type:"online",total_amount:amount,external_reference:String(orderId),processing_mode:"automatic",transactions:{payments:[{amount,payment_method:{id:"pix",type:"bank_transfer"}}]},payer:{email}}),signal:AbortSignal.timeout(25000)});
+  const data=await response.json().catch(()=>({}));
+  if(!response.ok)throw new Error(`Mercado Pago recusou a cobrança (HTTP ${response.status}): ${String(data.message||data.error||"erro sem detalhes").slice(0,180)}`);
+  const payment=data.transactions?.payments?.[0]||{},method=payment.payment_method||{};
+  if(!data.id||!method.qr_code||!method.qr_code_base64||String(data.external_reference||"")!==String(orderId)||Math.round(Number(data.total_amount)*100)!==Number(amountCents))throw new Error("O Mercado Pago retornou dados de cobrança incompletos ou divergentes.");
+  return {id:String(data.id),paymentId:String(payment.id||""),status:String(data.status||payment.status||"pending"),qrCode:String(method.qr_code),qrBase64:String(method.qr_code_base64),ticketUrl:String(method.ticket_url||"")};
+}
+async function getMercadoPagoOrder(order){
+  if(!mercadoPagoAccessToken||!order?.mpOrderId)return null;
+  const response=await fetch(`https://api.mercadopago.com/v1/orders/${encodeURIComponent(order.mpOrderId)}`,{headers:{Authorization:`Bearer ${mercadoPagoAccessToken}`,Accept:"application/json"},signal:AbortSignal.timeout(15000)});
+  const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(`Consulta Mercado Pago HTTP ${response.status}: ${String(data.message||data.error||"").slice(0,160)}`);return data;
+}
 const verifiedRoleName = (process.env.VERIFIED_ROLE_NAME || "Verificado").trim();
 const adminRoleName = (process.env.ADMIN_ROLE_NAME || "💎・『𝐀𝐃𝐌』⚡").trim();
 const ownerId = (process.env.OWNER_ID || "1563710569385558056").trim();
 const adminPanelKey = (process.env.ADMIN_PANEL_KEY || "").trim();
 const keyGeneratorApiBase=String(process.env.KEYGEN_API_URL||"https://frost-gerador-api.onrender.com").trim().replace(/\/+$/g,"");
+const keyGeneratorPanelUrl=String(process.env.KEYGEN_PANEL_URL||"https://equip-generation-site.vercel.app").trim();
 const keyGeneratorBackupToken=String(process.env.KEYGEN_BACKUP_TOKEN||"").trim();
 const keyGeneratorUsername=String(process.env.KEYGEN_RESELLER_USERNAME||"").trim();
 const keyGeneratorPassword=String(process.env.KEYGEN_RESELLER_PASSWORD||"");
@@ -1356,16 +1375,16 @@ function startDashboard() {
       const found=requireSession(req,res);if(!found)return;if(!requireCsrf(req,res,found.session))return;
       if(!isSecureRequest(req)&&!(["127.0.0.1","localhost","::1"].includes(host)))return sendJson(res,426,{error:"Para comprar, configure o site atrás de HTTPS."});
       if(!rateAllowed(req,"order",8,10*60*1000))return sendJson(res,429,{error:"Muitas tentativas de compra. Aguarde alguns minutos."});
-      if(!pixReady(pixSettings))return sendJson(res,503,{error:"O Pix ainda não está configurado pelo dono da loja."});
+      if(!mercadoPagoAccessToken)return sendJson(res,503,{error:"O pagamento automático ainda não está configurado no bot."});
       const body=await readJson(req,4096),product=productById(String(body.productId||"")),quantity=Number(body.quantity||1);
       if(!product||product.active===false||productServiceStatus(product)!=="on"||storeById(product.storeId)?.active===false)return sendJson(res,404,{error:"Produto indisponível ou em manutenção."});
       if(!product.link&&!product.fileDelivery&&!isAccountProduct(product))return sendJson(res,409,{error:"Este produto ainda não tem link, arquivo ou contas de entrega configurados."});
       if(!Number.isSafeInteger(quantity)||quantity<1||quantity>10)return sendJson(res,400,{error:"A quantidade deve ser de 1 a 10."});
       if(availableStock(product)<quantity)return sendJson(res,409,{error:`Estoque insuficiente. Disponível: ${availableStock(product)}.`});
       const total=product.cents*quantity,orderId=`WEB${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
-      const pixPayload=makePixPayload(total/100,orderId,pixSettings),qrDataUrl=await QRCode.toDataURL(pixPayload,{type:"image/png",width:360,margin:2,errorCorrectionLevel:"M"});
+      const mp=await createMercadoPagoPixOrder({orderId,amountCents:total,payerEmail:found.account.email,description:product.name}),pixPayload=mp.qrCode,qrDataUrl=`data:image/png;base64,${mp.qrBase64}`;
       const snapshot={name:product.name,category:product.category||"Geral",link:product.link||"",generatorSite:product.generatorSite||"",fileDelivery:product.fileDelivery||null,storeId:product.storeId,accountDelivery:product.accountDelivery===true,accountDeliveryMode:product.accountDeliveryMode||"name"};
-      orders[orderId]={id:orderId,source:"web",userId:found.account.id,accountUsername:found.account.username,buyerName:found.account.username,productId:product.id,items:[{productId:product.id,quantity,unitCents:product.cents,productSnapshot:snapshot}],productSnapshot:snapshot,originalCents:total,discountCents:0,cents:total,couponCode:null,confirmed:false,cancelled:false,assignedTo:null,guildId:null,channelId:null,createdAt:new Date().toISOString()};
+      orders[orderId]={id:orderId,source:"web",paymentProvider:"mercadopago",payerEmail:found.account.email,mpOrderId:mp.id,mpPaymentId:mp.paymentId,mpStatus:mp.status,mpPixCode:mp.qrCode,mpTicketUrl:mp.ticketUrl,userId:found.account.id,accountUsername:found.account.username,buyerName:found.account.username,productId:product.id,items:[{productId:product.id,quantity,unitCents:product.cents,productSnapshot:snapshot}],productSnapshot:snapshot,originalCents:total,discountCents:0,cents:total,couponCode:null,confirmed:false,cancelled:false,assignedTo:null,guildId:null,channelId:null,createdAt:new Date().toISOString()};
       saveJson(ordersFile,orders);return sendJson(res,201,{orderId,pixPayload,qrDataUrl,cents:total,productName:product.name});
     }
     if(route==="/api/account/library"&&req.method==="GET"){
@@ -1623,6 +1642,7 @@ function startDashboard() {
     const confirmMatch=route.match(/^\/api\/web-orders\/([^/]+)\/confirm$/);
     if(confirmMatch&&req.method==="POST"){
       const order=orders[decodeURIComponent(confirmMatch[1])];if(!order||order.source!=="web")return sendJson(res,404,{error:"Pedido web não encontrado."});
+      return sendJson(res,409,{error:"A confirmação manual foi desativada. O Mercado Pago confirma e libera o pedido automaticamente quando aprovar o Pix."});
       if(order.confirmed)return sendJson(res,409,{error:"Esse pedido já foi confirmado."});if(order.cancelled)return sendJson(res,409,{error:"Esse pedido foi cancelado."});
       const items=order.items||[{productId:order.productId,quantity:1}];
       for(const item of items){const product=productById(item.productId),qty=Number(item.quantity||1);if(!product)return sendJson(res,409,{error:`Produto ${item.productSnapshot?.name||item.productId} não existe no catálogo.`});if(productServiceStatus(product)!=="on")return sendJson(res,409,{error:`${product.name} está OFF ou em manutenção.`});if(isAccountProduct(product)&&availableAccountCount(product)<qty)return sendJson(res,409,{error:`Contas insuficientes para ${product.name}.`});if(Number.isInteger(product.stock)&&product.stock<qty)return sendJson(res,409,{error:`Estoque insuficiente para ${product.name}.`});}
@@ -1714,13 +1734,11 @@ const commands = [
   new SlashCommandBuilder().setName("publicar-paineis").setDescription("Publicar botões de acesso aos painéis ADM e do dono (dono)")
     .addChannelOption(o=>o.setName("canal_adm").setDescription("Canal onde ficará o botão do Painel ADM").addChannelTypes(ChannelType.GuildText).setRequired(true))
     .addChannelOption(o=>o.setName("canal_dono").setDescription("Canal onde ficará o botão do Painel do Dono").addChannelTypes(ChannelType.GuildText).setRequired(true)),
-  new SlashCommandBuilder().setName("publicar-painel-vendedor").setDescription("Publicar os botões de ponto e cadastro Pix da equipe")
+  new SlashCommandBuilder().setName("publicar-painel-vendedor").setDescription("Publicar o aviso de pagamento automático")
     .addChannelOption(o=>o.setName("canal").setDescription("Canal onde ficará o painel de vendedores").addChannelTypes(ChannelType.GuildText).setRequired(true)),
   new SlashCommandBuilder().setName("verificacao").setDescription("Publica o painel para novos membros se verificarem (ADM)"),
   new SlashCommandBuilder().setName("minhas-vendas").setDescription("Mostra seus pedidos recebidos, confirmados e recusados"),
   new SlashCommandBuilder().setName("fila-vendas").setDescription("Mostra as filas de vendas e vendedores online (equipe)"),
-  new SlashCommandBuilder().setName("bater-ponto").setDescription("Entrar na fila para receber novos tickets"),
-  new SlashCommandBuilder().setName("bater-saida").setDescription("Sair da fila de novos tickets"),
   new SlashCommandBuilder().setName("pix-vendedor").setDescription("Cadastrar seus próprios dados Pix para receber pedidos"),
   new SlashCommandBuilder().setName("privatizar-servidor").setDescription("Tornar canais privados e manter apenas o canal de verificação público (dono)"),
   new SlashCommandBuilder().setName("configurar-canais-privados").setDescription("Selecionar canais privados e os cargos autorizados (dono)"),
@@ -1768,6 +1786,7 @@ const commands = [
   new SlashCommandBuilder().setName("restaurar-produtos").setDescription("Importar produtos e lojas de um backup JSON (dono)").addAttachmentOption(o=>o.setName("arquivo").setDescription("Arquivo criado por /backup-produtos").setRequired(true)),
   new SlashCommandBuilder().setName("configurar-canais").setDescription("Criar e conectar automaticamente os canais da loja (dono)"),
   new SlashCommandBuilder().setName("painel-web").setDescription("Iniciar o painel administrativo web (dono)"),
+  new SlashCommandBuilder().setName("painel-online").setDescription("Publicar o link do painel de keys (dono)"),
   new SlashCommandBuilder().setName("canal-notificacoes").setDescription("Configurar o canal central de notificações (dono)").addChannelOption(o=>o.setName("canal").setDescription("Canal de texto para avisos da loja").addChannelTypes(ChannelType.GuildText).setRequired(true)),
   new SlashCommandBuilder().setName("criar-canais-logs").setDescription("Criar e conectar automaticamente os canais privados de logs (dono)"),
   new SlashCommandBuilder().setName("prazo-pedidos").setDescription("Definir validade de pedidos não pagos em horas (dono)").addIntegerOption(o=>o.setName("horas").setDescription("De 1 a 168 horas").setMinValue(1).setMaxValue(168).setRequired(true)),
@@ -2633,15 +2652,31 @@ function adminPanel(storeId = null) {
 }
 const PAYMENT_WAITING_FOR_ASSIGNEE = "**Pagamento:** Aguardando um ADM assumir este pedido. O Pix do responsável aparecerá aqui quando ele assumir.";
 const pendingSaleClaims = new Set();
+const mercadoPagoSettlementLocks=new Set();
+async function settleMercadoPagoOrder(order,remote){
+  if(!order||!remote||order.confirmed||order.cancelled||String(remote.external_reference||"")!==String(order.id))return false;
+  if(Math.round(Number(remote.total_amount)*100)!==Number(order.cents||0))throw new Error("O total confirmado pelo Mercado Pago não corresponde ao pedido local.");
+  const payment=remote.transactions?.payments?.[0]||{},status=String(remote.status||payment.status||"").toLowerCase(),detail=String(payment.status_detail||remote.status_detail||"").toLowerCase();
+  const paid=status==="processed"||(payment.status==="processed"&&detail==="accredited");
+  if(!paid){if(["canceled","rejected","expired"].includes(status)){order.cancelled=true;order.cancelledAt=new Date().toISOString();}order.mpStatus=status||"pending";saveJson(ordersFile,orders);return false;}
+  const items=Array.isArray(order.items)&&order.items.length?order.items:[{productId:order.productId,quantity:1}],guild=order.guildId?client.guilds.cache.get(String(order.guildId)):null;
+  for(const item of items){const product=productById(item.productId),qty=Math.max(1,Number(item.quantity||1));if(!product)throw new Error(`Produto ${item.productId} não existe no catálogo.`);if(productServiceStatus(product)!=="on")throw new Error(`${product.name} está OFF ou em manutenção.`);if(isAccountProduct(product)&&availableAccountCount(product)<qty)throw new Error(`Contas insuficientes para ${product.name}.`);if(Number.isInteger(product.stock)&&product.stock<qty)throw new Error(`Estoque insuficiente para ${product.name}.`);}
+  if(items.some(item=>productById(item.productId)?.keyDelivery===true)){const keyGuild=guild||client.guilds.cache.find(g=>g.members.cache.has(String(ownerId)))||client.guilds.cache.first();await ensureOrderGeneratedKeys(order,items,keyGuild);}
+  for(const item of items){const product=productById(item.productId),qty=Math.max(1,Number(item.quantity||1));if(isAccountProduct(product))item.deliveredAccounts=product.accountInventory.splice(0,qty);if(Number.isInteger(product.stock)){const before=product.stock;product.stock-=qty;stockMovements.unshift({at:new Date().toISOString(),userId:"mercadopago",productId:product.id,productName:product.name,type:"venda-pix-automatica",quantity:-qty,before,after:product.stock});}}
+  order.stockDeducted=true;order.confirmed=true;order.confirmedAt=new Date().toISOString();order.confirmedBy="mercadopago";order.confirmedByName="Mercado Pago (automático)";order.mpStatus=status;order.mpPaymentId=String(payment.id||order.mpPaymentId||"");order.sellerId=order.assignedTo||ownerId;order.refusedAt=null;order.refusedBy=null;stopSaleQueueReminder(order.id);
+  saveProducts([...new Set(items.map(item=>productById(item.productId)?.storeId).filter(Boolean))]);saveJson(stockMovementsFile,stockMovements);saveJson(ordersFile,orders);
+  if(order.source!=="web"){const loyaltyProfile=addLoyaltyPoints(order.userId,order.cents||0,order);if(loyaltyProfile&&order.guildId)await applyLoyaltyRole(order.guildId,order.userId,loyaltyProfile).catch(error=>console.warn("Falha ao aplicar nível após Pix automático:",error.message));if(awardReferral(order.userId)){const inviterId=v3Data.referrals[order.userId];client.users.fetch(inviterId).then(user=>user.send("🎁 Você recebeu 50 pontos bônus de indicação PHZINNN!")).catch(()=>{});}}
+  if(order.couponCode&&coupons[order.couponCode]&&!order.couponCounted){const coupon=coupons[order.couponCode];coupon.usageByUser=coupon.usageByUser||{};coupon.usageByUser[String(order.userId)]=couponUserUseCount(coupon,order.userId)+1;coupon.usedUsers=Array.isArray(coupon.usedUsers)?coupon.usedUsers:[];if(!coupon.usedUsers.includes(order.userId))coupon.usedUsers.push(order.userId);coupon.used=Object.values(coupon.usageByUser).reduce((sum,count)=>sum+Number(count||0),0);order.couponCounted=true;saveCoupons();}
+  let dmSent=order.source==="web";if(order.source!=="web")try{const lines=[],files=[];for(const item of items){const product=productById(item.productId);if(item.generatedKeys?.length)lines.push(`**${product?.name||"Produto"}**\n${item.generatedKeys.map((entry,index)=>`${index+1}. \`${entry.key}\`${entry.expiresAt?` — expira <t:${Math.floor(new Date(entry.expiresAt).getTime()/1000)}:F>`:""}`).join("\n")}`);else if(item.deliveredAccounts?.length)lines.push(`**${product?.name||"Produto"}**\n${item.deliveredAccounts.map((account,index)=>`Conta ${index+1}: ${account}`).join("\n")}`);else if(product?.fileDelivery?.channelId&&product?.fileDelivery?.messageId){const storage=await client.channels.fetch(product.fileDelivery.channelId),stored=storage?.isTextBased()?await storage.messages.fetch(product.fileDelivery.messageId):null,attachment=stored?.attachments?.first();if(!attachment)throw new Error(`Arquivo de entrega ausente para ${product.name}.`);const response=await fetch(attachment.url);if(!response.ok)throw new Error(`Falha ao buscar arquivo de ${product.name}.`);files.push(new AttachmentBuilder(Buffer.from(await response.arrayBuffer()),{name:attachment.name||product.fileDelivery.fileName||"produto"}));lines.push(`**${product.name}** × ${item.quantity||1} — arquivo anexado.`);}else lines.push(`**${product?.name||"Produto"}** × ${item.quantity||1}\n${product?.link||"Entre em contato com o suporte."}`);}const delivery=await(await client.users.fetch(String(order.userId))).send({content:`💎 **Pagamento confirmado automaticamente!**\nPedido: \`${order.id}\`\nValor: ${money(order.cents||0)}\n\n${lines.join("\n\n")}`,files});order.deliveryDmChannelId=delivery.channelId;order.deliveryDmMessageId=delivery.id;saveJson(ordersFile,orders);dmSent=true;}catch(error){order.dmFailed=true;order.dmFailure=String(error.message||error).slice(0,200);saveJson(ordersFile,orders);console.warn(`Pix aprovado, mas a entrega por DM falhou (${order.id}):`,error.message);}
+  if(order.guildId)await sendCentralNotification(order.guildId,`✅ Pix aprovado automaticamente pelo Mercado Pago. Pedido ${order.id}; comprador <@${order.userId}>; vendedor <@${order.sellerId}>; total ${money(order.cents||0)}.`);
+  const channel=order.channelId?await client.channels.fetch(String(order.channelId)).catch(()=>null):null;if(channel?.isTextBased()){await channel.send({content:`✅ **Pagamento aprovado automaticamente pelo Mercado Pago.** ${dmSent?`A entrega foi enviada por DM para <@${order.userId}>.`:"Não consegui enviar a DM; confira as permissões de mensagens privadas."}`,allowedMentions:{users:[String(order.userId)]}}).catch(()=>{});setTimeout(()=>channel.delete("Pagamento Pix aprovado automaticamente").catch(()=>{}),5000);}
+  return true;
+}
+async function pollMercadoPagoOrders(){if(!mercadoPagoAccessToken)return;for(const order of Object.values(orders)){if(!order||order.paymentProvider!=="mercadopago"||order.confirmed||order.cancelled||!order.mpOrderId||mercadoPagoSettlementLocks.has(String(order.id)))continue;mercadoPagoSettlementLocks.add(String(order.id));try{const response=await fetch(`https://api.mercadopago.com/v1/orders/${encodeURIComponent(order.mpOrderId)}`,{headers:{Authorization:`Bearer ${mercadoPagoAccessToken}`,Accept:"application/json"},signal:AbortSignal.timeout(15000)}),remote=await response.json().catch(()=>({}));if(!response.ok)throw new Error(`HTTP ${response.status} ${String(remote.message||"").slice(0,120)}`);await settleMercadoPagoOrder(order,remote);}catch(error){const last=Date.parse(order.mpLastErrorAt||"")||0;if(Date.now()-last>5*60*1000){console.warn(`Falha verificando Pix do pedido ${order.id}:`,error.message);order.mpLastErrorAt=new Date().toISOString();saveJson(ordersFile,orders);}}finally{mercadoPagoSettlementLocks.delete(String(order.id));}}}
 function anySellerOnDuty(){return sellerState.queue.some(id=>sellerState.online?.[id]);}
 function ticketControls(orderId, isSale, assigned=Boolean(orders[orderId]?.assignedTo)) {
-  const buttons = isSale&&assigned ? [] : isSale&&!anySellerOnDuty() ? [new ButtonBuilder().setCustomId(`seller-waiting:${orderId}`).setLabel("⏳ Aguardando vendedor bater ponto").setStyle(ButtonStyle.Secondary).setDisabled(true)] : [new ButtonBuilder().setCustomId(isSale ? `assume-sale:${orderId}` : "assume-support").setLabel("🙋 Assumir").setStyle(ButtonStyle.Primary)];
-  if (!isSale) buttons.push(new ButtonBuilder().setCustomId("support-quick-replies").setLabel("💬 Respostas rápidas").setStyle(ButtonStyle.Secondary));
-  if (isSale&&(anySellerOnDuty()||assigned)) {
-    if(assigned)buttons.push(new ButtonBuilder().setCustomId(`refuse:${orderId}`).setLabel("❌ Recusar pedido").setStyle(ButtonStyle.Danger));
-    buttons.push(new ButtonBuilder().setCustomId(`order-download:${orderId}`).setLabel("📥 Downloads").setStyle(ButtonStyle.Secondary));
-  }
-  if(isSale)buttons.push(new ButtonBuilder().setCustomId(`confirm:${orderId}`).setLabel("✅ Confirmar pagamento e entregar").setStyle(ButtonStyle.Success));
+  if(isSale)return [];
+  const buttons=[new ButtonBuilder().setCustomId("assume-support").setLabel("🙋 Assumir").setStyle(ButtonStyle.Primary),new ButtonBuilder().setCustomId("support-quick-replies").setLabel("💬 Respostas rápidas").setStyle(ButtonStyle.Secondary)];
   buttons.push(new ButtonBuilder().setCustomId("close-ticket").setLabel("Fechar ticket").setStyle(ButtonStyle.Danger));
   return [new ActionRowBuilder().addComponents(buttons)];
 }
@@ -2655,8 +2690,17 @@ async function refreshOpenSaleTicketControls(guild){
     await startSaleQueueReminder(orderId,true);
   }
 }
+async function refreshAutomaticPaymentTicketControls(){
+  for(const [orderId,order] of Object.entries(orders)){
+    if(!order?.guildId||order.confirmed||order.cancelled||!order.channelId)continue;
+    const channel=client.channels.cache.get(String(order.channelId));if(!channel?.isTextBased())continue;
+    const messages=await channel.messages.fetch({limit:30}).catch(()=>null);
+    const message=messages?.find(m=>m.author.id===client.user.id&&m.embeds.some(e=>["🛒 Ticket de compra","🛒 Pedido com carrinho • PHZINNN"].includes(e.title)));
+    if(message)await message.edit({components:ticketControls(orderId,true)}).catch(error=>console.warn("Não consegui atualizar os botões do Pix automático:",error.message));
+  }
+}
 const saleQueueReminderTimers=new Map(),saleQueueReminderIntervalMs=10_000;
-function saleOrderAwaitingSeller(order){return Boolean(order&&!order.confirmed&&!order.cancelled&&!order.assignedTo&&!order.pixAssignedAt);}
+function saleOrderAwaitingSeller(order){return Boolean(order&&order.paymentProvider!=="mercadopago"&&!order.confirmed&&!order.cancelled&&!order.assignedTo&&!order.pixAssignedAt);}
 function stopSaleQueueReminder(orderId){const timer=saleQueueReminderTimers.get(String(orderId));if(timer)clearTimeout(timer);saleQueueReminderTimers.delete(String(orderId));}
 async function sendSaleQueuePing(orderId){
   const order=orders[orderId];if(!saleOrderAwaitingSeller(order))return false;
@@ -2739,7 +2783,8 @@ async function saveTicketTranscript(channel, closedBy) {
   if(logChannel?.isTextBased())await logChannel.send({content:`📄 Transcrição do ticket **#${channel.name}**, fechado por ${closedByMention}.`,files:[{attachment:filePath,name:fileName}]}).catch(error=>console.warn("Não consegui anexar a transcrição no canal de logs:",error.message));
   return {fileName,filePath,messageCount:messages.length};
 }
-async function createTicket(interaction, type, product = null, explanation = "") {
+function paymentEmailModal(customId="mp-checkout-cart") { const modal=new ModalBuilder().setCustomId(customId).setTitle("Pagamento Pix automático");modal.addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId("payer-email").setLabel("Seu e-mail para a cobrança Pix").setPlaceholder("voce@exemplo.com").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(254)));return modal; }
+async function createTicket(interaction, type, product = null, explanation = "", payerEmail = "") {
   // Confirma a interação imediatamente para evitar DiscordAPIError[10062] (Unknown interaction)
   // enquanto o Discord cria o canal privado e o bot publica as mensagens.
   await interaction.deferReply({ ephemeral: true });
@@ -2775,15 +2820,18 @@ async function createTicket(interaction, type, product = null, explanation = "")
     clearPendingCouponCode(interaction.user.id);
       if(coupon&&product.cents<couponMinCents(coupon))coupon=null;
     const discountDetails=purchaseDiscountDetails(interaction.user.id,product.cents,coupon,true,guild.id);coupon=discountDetails.appliedCoupon;const discountCents=discountDetails.discountCents,finalCents=discountDetails.total;
-  orders[orderId] = { id: orderId, userId: interaction.user.id, buyerName: interaction.user.globalName||interaction.user.username, guildId: guild.id, channelId: channel.id, productId: product.id, productSnapshot:{name:product.name,accountDelivery:product.accountDelivery===true,accountDeliveryMode:product.accountDeliveryMode||"name"}, originalCents: product.cents, discountCents, loyaltyTierKey:discountDetails.appliedLoyalty?discountDetails.loyalty.tier?.key:null,loyaltyDiscountPercent:discountDetails.appliedLoyalty?discountDetails.loyalty.percent:0,cents: finalCents, couponCode: coupon?.code || null, confirmed: false, assignedTo: null, assignedAt: null, receivedBy: [], createdAt: new Date().toISOString() };
+    let mp;try{mp=await createMercadoPagoPixOrder({orderId,amountCents:finalCents,payerEmail,description:product.name});}catch(error){await channel.delete("Falha ao gerar cobrança Pix automática").catch(()=>{});return interaction.editReply({content:`Não consegui gerar o Pix automático: ${error.message}`});}
+    orders[orderId] = { id: orderId, paymentProvider:"mercadopago",payerEmail:String(payerEmail).trim().toLowerCase(),mpOrderId:mp.id,mpPaymentId:mp.paymentId,mpStatus:mp.status,mpPixCode:mp.qrCode,mpTicketUrl:mp.ticketUrl, userId: interaction.user.id, buyerName: interaction.user.globalName||interaction.user.username, guildId: guild.id, channelId: channel.id, productId: product.id, productSnapshot:{name:product.name,accountDelivery:product.accountDelivery===true,accountDeliveryMode:product.accountDeliveryMode||"name"}, originalCents: product.cents, discountCents, loyaltyTierKey:discountDetails.appliedLoyalty?discountDetails.loyalty.tier?.key:null,loyaltyDiscountPercent:discountDetails.appliedLoyalty?discountDetails.loyalty.percent:0,cents: finalCents, couponCode: coupon?.code || null, confirmed: false, assignedTo: null, assignedAt: null, receivedBy: [], createdAt: new Date().toISOString() };
     saveJson(ordersFile, orders);
     const embed = new EmbedBuilder().setTitle("🛒 Ticket de compra")
-      .setDescription(`**Cliente:** <@${interaction.user.id}>\n**Produto:** ${product.name}\n**Valor original:** ${money(product.cents)}${coupon ? `\n**Cupom:** ${coupon.code} (-${Number(coupon.percent)}%)` : discountDetails.appliedLoyalty?`\n**Nível:** ${discountDetails.loyalty.tier?.name} (-${discountDetails.loyalty.percent}%)` : ""}${discountCents?`\n**Desconto:** ${money(discountCents)}`:""}\n**Total a pagar:** ${money(finalCents)}\n**Pedido:** \`${orderId}\`${explanation ? `\n\n**Explicação do cliente:**\n${explanation}` : ""}\n\n${PAYMENT_WAITING_FOR_ASSIGNEE}\n\nDepois que o Pix aparecer, envie o comprovante neste canal. A equipe vai conferir o pagamento no banco antes de entregar o produto.`)
+      .setDescription(`**Cliente:** <@${interaction.user.id}>\n**Produto:** ${product.name}\n**Valor original:** ${money(product.cents)}${coupon ? `\n**Cupom:** ${coupon.code} (-${Number(coupon.percent)}%)` : discountDetails.appliedLoyalty?`\n**Nível:** ${discountDetails.loyalty.tier?.name} (-${discountDetails.loyalty.percent}%)` : ""}${discountCents?`\n**Desconto:** ${money(discountCents)}`:""}\n**Total a pagar:** ${money(finalCents)}\n**Pedido:** \`${orderId}\`${explanation ? `\n\n**Explicação do cliente:**\n${explanation}` : ""}\n\nEscaneie o QR Code ou copie o Pix abaixo. O bot confirma o pagamento automaticamente e entrega o produto; não precisa enviar comprovante.`)
       .setColor(0x2878d0);
-    embed.addFields({ name: "🙋 Responsável pelo atendimento", value: "Aguardando um ADM assumir este ticket." });
-    await channel.send({ content: `<@${interaction.user.id}>`, embeds: [embed], components: ticketControls(orderId, true) });
+    embed.addFields({ name: "Pagamento", value: "Aguardando confirmação automática do Mercado Pago." });
+    embed.setImage("attachment://pix-qr.png");
+    await channel.send({ content: `<@${interaction.user.id}>`, embeds: [embed], files:[new AttachmentBuilder(Buffer.from(mp.qrBase64,"base64"),{name:"pix-qr.png"})], components: ticketControls(orderId, true) });
+    await channel.send({content:`**Pix copia e cola**\n\`\`\`${mp.qrCode}\n\`\`\``,allowedMentions:{parse:[]}});
     sendGuildLog(guild,"tickets","🛒 Ticket de compra aberto",`Cliente: ${interaction.user.globalName||interaction.user.username}\nProduto: ${product.name}\nPedido: ${orderId}`,0x57F287).catch(()=>{});
-    await sendCentralNotification(guild.id,`🛒 Novo pedido ${orderId} de <@${interaction.user.id}> — ${product.name} — ${money(finalCents)} — aguardando um ADM assumir.`);
+    await sendCentralNotification(guild.id,`🛒 Novo pedido ${orderId} de <@${interaction.user.id}> — ${product.name} — ${money(finalCents)} — aguardando pagamento automático.`);
     await startSaleQueueReminder(orderId,true);
   } else {
     const supportEmbed = new EmbedBuilder().setTitle("🎧 Atendimento de suporte").setDescription(`**Explicação do cliente:**\n${explanation}\n\nUm membro da equipe poderá assumir este atendimento e ajudar você.`).setColor(0x2878d0)
@@ -2795,7 +2843,7 @@ async function createTicket(interaction, type, product = null, explanation = "")
 }
 
 
-async function createCartTicket(interaction, cart, explanation = "") {
+async function createCartTicket(interaction, cart, explanation = "", payerEmail = "") {
   await interaction.deferReply({ ephemeral:true });
   const guild=interaction.guild;
   const existing=guild.channels.cache.find(c=>c.type===ChannelType.GuildText && c.topic===`MSA:sale:${interaction.user.id}`);
@@ -2804,7 +2852,7 @@ async function createCartTicket(interaction, cart, explanation = "") {
   const valid=cart.map(item=>({product:productById(item.productId),quantity:Number(item.quantity||1)}));
   if(valid.some(x=>!x.product)) return interaction.editReply({content:"Um produto do carrinho não existe mais. Remova-o e tente novamente."});
   for(const item of valid) if(availableStock(item.product)<item.quantity) return interaction.editReply({content:`Estoque insuficiente para **${item.product.name}**. Disponível: ${availableStock(item.product)}.`});
-  const channel=cartChannel;
+  const channel=cartChannel,previousCartName=channel.name;
   await channel.edit({name:`🛒-compra-${safeName(interaction.user.username)}`,topic:`MSA:sale:${interaction.user.id}`,reason:"Transformar o canal do carrinho no canal de pagamento"});
   await channel.permissionOverwrites.edit(interaction.user.id,{ViewChannel:true,SendMessages:true,ReadMessageHistory:true,AttachFiles:true});
   const adminRole=guild.roles.cache.find(role=>role.name===adminRoleName);
@@ -2815,16 +2863,18 @@ async function createCartTicket(interaction, cart, explanation = "") {
   if(coupon){const used=Object.values(orders).filter(o=>o?.confirmed&&String(o.couponCode||"").toUpperCase()===coupon.code).length;if(used>=Number(coupon.maxUses||0))coupon=null;}
   const discountDetails=purchaseDiscountDetails(interaction.user.id,subtotal,coupon,Boolean(coupon&&subtotal>=couponMinCents(coupon)),guild.id);coupon=discountDetails.appliedCoupon;const discount=discountDetails.discountCents,total=discountDetails.total;
   const items=valid.map(x=>({productId:x.product.id,quantity:x.quantity,unitCents:x.product.cents,productSnapshot:{name:x.product.name,accountDelivery:x.product.accountDelivery===true,accountDeliveryMode:x.product.accountDeliveryMode||"name"}}));
-  orders[orderId]={id:orderId,userId:interaction.user.id,buyerName:interaction.user.globalName||interaction.user.username,guildId:guild.id,channelId:channel.id,productId:items[0].productId,items,originalCents:subtotal,discountCents:discount,loyaltyTierKey:discountDetails.appliedLoyalty?discountDetails.loyalty.tier?.key:null,loyaltyDiscountPercent:discountDetails.appliedLoyalty?discountDetails.loyalty.percent:0,cents:total,couponCode:coupon?.code||null,confirmed:false,assignedTo:null,assignedAt:null,receivedBy:[],createdAt:new Date().toISOString()};
+  let mp;try{mp=await createMercadoPagoPixOrder({orderId,amountCents:total,payerEmail,description:valid.map(x=>x.product.name).join(", ")});}catch(error){await channel.edit({name:previousCartName,topic:`MSA:cart:${interaction.user.id}`,reason:"Falha ao gerar cobrança Pix automática; restaurar carrinho"}).catch(()=>{});return interaction.editReply({content:`Não consegui gerar o Pix automático: ${error.message}`});}
+  orders[orderId]={id:orderId,paymentProvider:"mercadopago",payerEmail:String(payerEmail).trim().toLowerCase(),mpOrderId:mp.id,mpPaymentId:mp.paymentId,mpStatus:mp.status,mpPixCode:mp.qrCode,mpTicketUrl:mp.ticketUrl,userId:interaction.user.id,buyerName:interaction.user.globalName||interaction.user.username,guildId:guild.id,channelId:channel.id,productId:items[0].productId,items,originalCents:subtotal,discountCents:discount,loyaltyTierKey:discountDetails.appliedLoyalty?discountDetails.loyalty.tier?.key:null,loyaltyDiscountPercent:discountDetails.appliedLoyalty?discountDetails.loyalty.percent:0,cents:total,couponCode:coupon?.code||null,confirmed:false,assignedTo:null,assignedAt:null,receivedBy:[],createdAt:new Date().toISOString()};
   saveJson(ordersFile,orders);
   const lines=valid.map(x=>`• **${x.product.name}** × ${x.quantity} — ${money(x.product.cents*x.quantity)}`).join("\n");
   const discountLabel=coupon?`Cupom ${coupon.code} (-${coupon.percent}%)`:discountDetails.appliedLoyalty?`${discountDetails.loyalty.tier?.name} (-${discountDetails.loyalty.percent}%)`:"";
-  const embed=new EmbedBuilder().setTitle("🛒 Pedido com carrinho • PHZINNN").setDescription(`**Cliente:** <@${interaction.user.id}>\n${lines}\n\n**Subtotal:** ${money(subtotal)}${discount?`\n**Desconto:** ${discountLabel} • ${money(discount)}`:""}\n**TOTAL:** ${money(total)}\n**Pedido:** \`${orderId}\`\n\n${PAYMENT_WAITING_FOR_ASSIGNEE}\n\nDepois que o Pix aparecer, envie o comprovante e aguarde a equipe conferir o recebimento no banco.`).setColor(0x2878d0).addFields({name:"🙋 Responsável pelo atendimento",value:"Aguardando um ADM assumir este pedido."});
+  const embed=new EmbedBuilder().setTitle("🛒 Pedido com carrinho • PHZINNN").setDescription(`**Cliente:** <@${interaction.user.id}>\n${lines}\n\n**Subtotal:** ${money(subtotal)}${discount?`\n**Desconto:** ${discountLabel} • ${money(discount)}`:""}\n**TOTAL:** ${money(total)}\n**Pedido:** \`${orderId}\`\n\nEscaneie o QR Code ou copie o Pix abaixo. O bot confirma o pagamento automaticamente e entrega os produtos; não precisa enviar comprovante.`).setColor(0x2878d0).setImage("attachment://pix-qr.png").addFields({name:"Pagamento",value:"Aguardando confirmação automática do Mercado Pago."});
   const oldMessages=await channel.messages.fetch({limit:100}).catch(()=>null);
   if(oldMessages)for(const oldMessage of oldMessages.values())await oldMessage.delete().catch(()=>{});
-  await channel.send({content:`<@${interaction.user.id}>`,embeds:[embed],components:ticketControls(orderId,true)});
+  await channel.send({content:`<@${interaction.user.id}>`,embeds:[embed],files:[new AttachmentBuilder(Buffer.from(mp.qrBase64,"base64"),{name:"pix-qr.png"})],components:ticketControls(orderId,true)});
+  await channel.send({content:`**Pix copia e cola**\n\`\`\`${mp.qrCode}\n\`\`\``,allowedMentions:{parse:[]}});
   sendGuildLog(guild,"tickets","🛒 Ticket de compra pelo carrinho aberto",`Cliente: ${interaction.user.globalName||interaction.user.username}\nProdutos: ${lines}\nPedido: ${orderId}`,0x57F287).catch(()=>{});
-  await sendCentralNotification(guild.id,`🛒 Novo pedido ${orderId} de <@${interaction.user.id}> — ${money(total)} — aguardando um ADM assumir.`);
+  await sendCentralNotification(guild.id,`🛒 Novo pedido ${orderId} de <@${interaction.user.id}> — ${money(total)} — aguardando pagamento automático.`);
   await startSaleQueueReminder(orderId,true);
   delete v3Data.cartLifecycle[channel.id];
   v3Data.carts[interaction.user.id]=[];delete v3Data.cartCoupons[interaction.user.id];delete v3Data.cartPanelMessages[interaction.user.id];saveV3();
@@ -2868,6 +2918,9 @@ client.once("ready", async () => {
   startKeyGeneratorBackup();
   recoverStoreBackupsFromDiscord().catch(error=>console.warn("Não consegui recuperar a configuração dos backups de loja:",error.message));
   console.log(`Conectado como ${client.user.tag} (ID: ${client.user.id})`);
+  refreshAutomaticPaymentTicketControls().catch(error=>console.warn("Falha ao atualizar os botões de pagamentos automáticos:",error.message));
+  if(mercadoPagoAccessToken){pollMercadoPagoOrders().catch(error=>console.error("Falha na verificação inicial dos pagamentos Mercado Pago:",error.message));const mercadoPagoTimer=setInterval(()=>pollMercadoPagoOrders().catch(error=>console.error("Falha ao verificar pagamentos Mercado Pago:",error.message)),15_000);mercadoPagoTimer.unref?.();console.log("Confirmação automática de pagamentos Mercado Pago ativada (verificação a cada 15 segundos).");}
+  else console.warn("Pagamento automático desligado: configure MERCADOPAGO_ACCESS_TOKEN nas variáveis do bot.");
   for(const [guildId,config] of Object.entries(botSettings.automaticKeyGeneration||{}).filter(([,entry])=>entry?.active))try{startAutomaticKeyGeneration(guildId);}catch(error){config.active=false;config.lastError=error.message;config.pausedAt=new Date().toISOString();saveBotSettings();console.warn(`Geração automática de keys pausada ao iniciar (${guildId}):`,error.message);}
   const queueCleanup=clearOrgWaitingQueuesOnRestart();if(queueCleanup.clearedQueues)console.log(`Filas limpas ao reiniciar: ${queueCleanup.clearedPlayers} jogador(es) removido(s) de ${queueCleanup.clearedQueues} fila(s); ${queueCleanup.refunded} aposta(s) antiga(s) devolvida(s).`);
   setInterval(()=>clearOrgWaitingQueuesAndRefresh().catch(error=>console.warn("Não consegui limpar as filas automaticamente:",error.message)),10*60*1000);
@@ -3490,10 +3543,9 @@ client.on("interactionCreate", async interaction => {
       if(interaction.commandName==="publicar-painel-vendedor"){
         if(!isOwner(interaction.user.id)&&!hasAdminRole(interaction.member))return interaction.reply({content:"⛔ Somente o dono ou um ADM pode publicar este painel.",ephemeral:true});
         const channel=interaction.options.getChannel("canal",true);if(!channel?.isTextBased())return interaction.reply({content:"Escolha um canal de texto válido.",ephemeral:true});
-        const embed=new EmbedBuilder().setTitle("🧑‍💼 Painel da equipe de vendas").setDescription("Use os botões abaixo para entrar ou sair da fila de atendimento e cadastrar seus próprios dados de recebimento Pix. O cadastro Pix é privado e visível apenas para a equipe autorizada.").setColor(0x2878d0);
-        const components=[new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId("seller-panel-clock-in").setLabel("🟢 Bater ponto").setStyle(ButtonStyle.Success),new ButtonBuilder().setCustomId("seller-panel-clock-out").setLabel("🔴 Bater saída").setStyle(ButtonStyle.Secondary),new ButtonBuilder().setCustomId("seller-panel-pix").setLabel("💳 Cadastrar chave Pix").setStyle(ButtonStyle.Primary))];
-        try{await channel.send({embeds:[embed],components});addOwnerLog(interaction,"Publicar painel de vendedores",`Canal #${channel.name} (${channel.id})`);return interaction.reply({content:`✅ Painel de ponto e cadastro Pix publicado em ${channel}.`,ephemeral:true});}
-        catch(error){console.error("Falha ao publicar o painel de vendedores:",error.message);return interaction.reply({content:"❌ Não consegui publicar. Confira se o bot pode ver o canal e enviar mensagens.",ephemeral:true});}
+        const embed=new EmbedBuilder().setTitle("💳 Pagamento automático").setDescription("O cliente paga pelo Pix do Mercado Pago. O bot verifica a aprovação e entrega o pedido automaticamente. Não é necessário bater ponto ou assumir a compra.").setColor(0x57F287);
+        try{await channel.send({embeds:[embed]});return interaction.reply({content:`✅ Aviso de pagamento automático publicado em ${channel}.`,ephemeral:true});}
+        catch(error){console.error("Falha ao publicar aviso de pagamento:",error.message);return interaction.reply({content:"❌ Não consegui publicar o aviso.",ephemeral:true});}
       }
       if (interaction.commandName === "painel-dono") {
         if (!isOwner(interaction.user.id)) return interaction.reply({ content: "⛔ Este painel é exclusivo do dono configurado no OWNER_ID.", ephemeral: true });
@@ -3617,7 +3669,7 @@ client.on("interactionCreate", async interaction => {
         if(sub==="finalizar"){
           if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});
           if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});
-          return createCartTicket(interaction,cart,"");
+          return interaction.showModal(paymentEmailModal("mp-checkout:cart"));
         }
       }
       if (interaction.commandName === "vip" || interaction.commandName === "meunivel") {
@@ -3765,6 +3817,11 @@ client.on("interactionCreate", async interaction => {
       if (interaction.commandName === "painel-web") {
         if(!isOwner(interaction.user.id))return interaction.reply({content:"Somente o dono pode iniciar o painel web.",ephemeral:true});
         try{startDashboard();const publicDashboard=String(process.env.DASHBOARD_PUBLIC||"").trim().toLowerCase()==="true",publicUrl=String(process.env.DASHBOARD_PUBLIC_URL||"").trim().replace(/\/+$/g,"");if(publicDashboard)return interaction.reply({content:`🌐 Painel administrativo publicado no Skyhost.${publicUrl?`\nAbrir: ${publicUrl}`:" Abra a URL pública do serviço Web no painel Skyhost."}\nAcesso protegido pela senha DASHBOARD_PASSWORD.`,ephemeral:true});const port=Number(process.env.PORT||process.env.DASHBOARD_PORT||8787);return interaction.reply({content:`🌐 Painel administrativo (somente neste PC): http://127.0.0.1:${port}\nO painel não fica disponível para outras pessoas pela internet ou rede local.`,ephemeral:true});}catch(e){return interaction.reply({content:`Não foi possível iniciar o painel: ${e.message}`,ephemeral:true});}
+      }
+      if(interaction.commandName==="painel-online"){
+        if(!isOwner(interaction.user.id))return interaction.reply({content:"Somente o dono pode publicar o painel de keys.",ephemeral:true});
+        let panelUrl;try{panelUrl=new URL(keyGeneratorPanelUrl);if(panelUrl.protocol!=="https:")throw new Error("HTTPS obrigatório");}catch{return interaction.reply({content:"O endereço do painel não está configurado. Defina KEYGEN_PANEL_URL nas variáveis do bot.",ephemeral:true});}
+        return interaction.reply({content:"🔑 **Painel de keys online**\nEntre com seu usuário e sua key. Na tela de login, marque **Salvar usuário e KEY** se quiser que o navegador lembre os dados neste dispositivo.",components:[new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel("🔐 Abrir painel de keys").setStyle(ButtonStyle.Link).setURL(panelUrl.toString()))],allowedMentions:{parse:[]}});
       }
 
 
@@ -5143,6 +5200,13 @@ client.on("interactionCreate", async interaction => {
       return interaction.reply({ content: `✅ Produto criado: **${product.name}** — ${money(product.cents)} — estoque: **${quantity}** unidade(s). Ele já foi salvo na loja.`, ephemeral: true });
     }
 
+    if(interaction.isModalSubmit()&&interaction.customId.startsWith("mp-checkout:")){
+      if(!mercadoPagoAccessToken)return interaction.reply({content:"⛔ O pagamento automático está indisponível: configure MERCADOPAGO_ACCESS_TOKEN nas variáveis do bot.",ephemeral:true});
+      const payerEmail=interaction.fields.getTextInputValue("payer-email").trim(),target=interaction.customId.slice("mp-checkout:".length);
+      if(target==="cart"){const cart=cartFor(interaction.user.id);if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});return createCartTicket(interaction,cart,"",payerEmail);}
+      if(target.startsWith("product:")){const product=productById(target.slice("product:".length));if(!product)return interaction.reply({content:"Produto não encontrado. Atualize a loja e tente novamente.",ephemeral:true});if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});return createTicket(interaction,"sale",product,"",payerEmail);}
+      return interaction.reply({content:"Checkout inválido. Volte à loja e tente novamente.",ephemeral:true});
+    }
     if (interaction.isModalSubmit() && interaction.customId.startsWith("ticket-explanation:")) {
       const target=interaction.customId.slice("ticket-explanation:".length);
       if(target==="support"){
@@ -5154,14 +5218,14 @@ client.on("interactionCreate", async interaction => {
         const cart=cartFor(interaction.user.id);
         if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});
         if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});
-        return createCartTicket(interaction,cart,"");
+        return interaction.showModal(paymentEmailModal("mp-checkout:cart"));
       }
       if(target.startsWith("buy:")){
         if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção e não está aceitando novas compras.",ephemeral:true});
         const product=productById(target.slice(4));
         if(!product)return interaction.reply({content:"Produto não encontrado. Avise um ADM.",ephemeral:true});
         if(availableStock(product)<=0)return interaction.reply({content:"Este produto está esgotado no momento.",ephemeral:true});
-        return createTicket(interaction,"sale",product,"");
+        return interaction.showModal(paymentEmailModal(`mp-checkout:product:${product.id}`));
       }
     }
     if (interaction.isModalSubmit() && interaction.customId === "cart-coupon-modal") {
@@ -5464,17 +5528,7 @@ client.on("interactionCreate", async interaction => {
 
     if (interaction.isButton()) {
       if(["seller-panel-clock-in","seller-panel-clock-out"].includes(interaction.customId)){
-        if(!interaction.guild||!hasSellerPermission(interaction.member,"clockIn")||!hasSellerPermission(interaction.member,"receiveTickets"))return interaction.reply({content:"Você precisa das permissões **Bater ponto** e **Receber novos tickets**.",ephemeral:true});
-        const id=interaction.user.id;sellerState.online=sellerState.online||{};sellerState.queue=sellerState.queue||[];sellerState.stats=sellerState.stats||{};
-        if(interaction.customId==="seller-panel-clock-in"){
-          if(sellerState.online[id])return interaction.reply({content:`Você já está no ponto.\n\nFila atual:\n${sellerQueueText()}`,ephemeral:true});
-          sellerState.online[id]=true;if(!sellerState.queue.includes(id))sellerState.queue.push(id);sellerState.stats[id]=sellerState.stats[id]||{received:0,confirmed:0,refused:0,shifts:[]};sellerState.stats[id].shifts.push({in:new Date().toISOString(),out:null});saveSellerState();
-          refreshOpenSaleTicketControls(interaction.guild).catch(error=>console.warn("Falha ao atualizar pedidos após mudança de ponto:",error.message));
-          return interaction.reply({content:`🟢 Ponto registrado! Você entrou na fila.\n\n${sellerQueueText()}\n\nO primeiro vendedor online recebe os novos pedidos.`,ephemeral:true});
-        }
-        if(!sellerState.online[id])return interaction.reply({content:"Você não está com o ponto ativo.",ephemeral:true});
-        sellerState.online[id]=false;const stats=sellerState.stats[id];if(stats?.shifts?.length){const last=stats.shifts[stats.shifts.length-1];if(!last.out)last.out=new Date().toISOString()}sellerState.queue=sellerState.queue.filter(x=>x!==id);saveSellerState();refreshOpenSaleTicketControls(interaction.guild).catch(error=>console.warn("Falha ao atualizar pedidos após mudança de ponto:",error.message));
-        return interaction.reply({content:`🔴 Saída registrada. Você não receberá novos tickets; os que já assumiu continuam sob sua responsabilidade.\n\nFila atual:\n${sellerQueueText()}`,ephemeral:true});
+        return interaction.reply({content:"O ponto de vendas foi desativado. Os pagamentos são automáticos.",ephemeral:true});
       }
       if(interaction.customId==="seller-panel-pix"){
         if(!hasSellerPermission(interaction.member,"clockIn")&&!hasAdminRole(interaction.member))return interaction.reply({content:"⛔ Apenas vendedores e ADMs autorizados podem cadastrar o próprio Pix.",ephemeral:true});
@@ -5534,7 +5588,7 @@ client.on("interactionCreate", async interaction => {
         if(interaction.customId==="cart-pay"){
           if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});
           if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});
-          return createCartTicket(interaction,cart,"");
+          return interaction.showModal(paymentEmailModal("mp-checkout:cart"));
         }
         if(interaction.customId==="cart-coupon"){
           if(!cart.length)return interaction.reply({content:"Adicione um produto antes de aplicar um cupom.",ephemeral:true});
@@ -5605,7 +5659,7 @@ client.on("interactionCreate", async interaction => {
         v3Data.carts[interaction.user.id]=[];delete v3Data.cartCoupons[interaction.user.id];saveV3();const channel=cartChannelFor(interaction.guild,interaction.user.id);if(channel)await updateCartChannel(interaction.guild,interaction.user,channel);return interaction.reply({content:"🧹 Carrinho esvaziado.",ephemeral:true});
       }
       if(interaction.customId==="user-cart-finalize"){
-        const cart=cartFor(interaction.user.id);if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});return createCartTicket(interaction,cart,"");
+        const cart=cartFor(interaction.user.id);if(!cart.length)return interaction.reply({content:"Seu carrinho está vazio.",ephemeral:true});if(botSettings.maintenance)return interaction.reply({content:"A loja está em manutenção.",ephemeral:true});return interaction.showModal(paymentEmailModal("mp-checkout:cart"));
       }
       if(interaction.customId.startsWith("user-review-rate:")){
         const [,orderId,ratingRaw]=interaction.customId.split(":"),order=orders[orderId],rating=Number(ratingRaw);
@@ -5728,7 +5782,7 @@ client.on("interactionCreate", async interaction => {
         const p = productById(interaction.customId.slice(4));
         if (!p) return interaction.reply({ content: "Produto não encontrado. Avise um ADM.", ephemeral: true });
         if (availableStock(p) <= 0) return interaction.reply({ content: "⛔ Este produto está esgotado no momento.", ephemeral: true });
-        return createTicket(interaction,"sale",p,"");
+        return interaction.showModal(paymentEmailModal(`mp-checkout:product:${p.id}`));
       }
       if (interaction.customId === "cancel-buy") {
         return interaction.update({ content: "Compra cancelada. Você pode selecionar outro produto na loja quando quiser.", embeds: [], components: [] });
@@ -5747,6 +5801,7 @@ client.on("interactionCreate", async interaction => {
       if (interaction.customId === "open-support") return interaction.showModal(ticketExplanationModal("ticket-explanation:support","🎧 Explique seu atendimento"));
       if (interaction.customId === "assume-support" || interaction.customId.startsWith("assume-sale:")) {
         const isSale = interaction.customId.startsWith("assume-sale:");
+        if(isSale)return interaction.reply({content:"Este pedido usa pagamento automático e não precisa ser assumido.",ephemeral:true});
         const requiredRole = isSale ? sellerRoleName : supportRoleName;
         if(isSale&&!sellerState.online?.[interaction.user.id])return interaction.reply({content:"⏱️ Bata o ponto no painel de vendedores antes de assumir um pedido.",ephemeral:true});
         if (!(isSale ? hasSellerPermission(interaction.member, "assumeTickets") || hasSellerPermission(interaction.member, "receiveTickets") || hasAdminRole(interaction.member) : can(interaction.member, "assumeTickets") || hasRole(interaction.member, requiredRole))) {
@@ -5861,6 +5916,7 @@ client.on("interactionCreate", async interaction => {
         return;
       }
       if (interaction.customId.startsWith("confirm:")) {
+        return interaction.reply({content:"A confirmação manual foi desativada. O Mercado Pago atualiza e confirma o pedido automaticamente depois que o pagamento for aprovado.",ephemeral:true});
         const ownerCanConfirm=isOwner(interaction.user.id);
         if(!ownerCanConfirm&&!sellerState.online?.[interaction.user.id])return interaction.reply({content:"⏱️ Bata o ponto no painel de vendedores antes de confirmar um pagamento.",ephemeral:true});
         if (!ownerCanConfirm&&!hasSellerPermission(interaction.member, "confirmPayments") && !hasAdminRole(interaction.member)) return interaction.reply({ content: "Você não tem permissão para confirmar pagamentos.", ephemeral: true });
